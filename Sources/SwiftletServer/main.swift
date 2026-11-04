@@ -676,6 +676,16 @@ final class HTTPHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
+    private let session: SwiftletSession
+    private let modelName: String
+    private let generationQueue: DispatchQueue
+
+    init(session: SwiftletSession, modelName: String, generationQueue: DispatchQueue) {
+        self.session = session
+        self.modelName = modelName
+        self.generationQueue = generationQueue
+    }
+
     private var requestHead: HTTPRequestHead?
     private var body = ByteBuffer()
     /// Set once a request has been refused from its head or its body size:
@@ -774,6 +784,8 @@ final class HTTPHandler: ChannelInboundHandler {
         let channel = context.channel
         let cancellation = GenerationCancellation()
         let owner = generationOwner
+        let session = self.session
+        let modelName = self.modelName
         guard owner.register(id: id, cancellation: cancellation) else {
             respondError(context, RequestRefusal(
                 status: .serviceUnavailable, description: "server is shutting down",
@@ -882,10 +894,10 @@ final class HTTPHandler: ChannelInboundHandler {
                         for part in parts {
                             switch part {
                             case .text(let text):
-                                writeSSE(completionPayload(id: id, text: nil, delta: text, finish: nil))
+                                writeSSE(completionPayload(id: id, text: nil, delta: text, finish: nil, model: modelName))
                             case .call(let call, let index):
                                 writeSSE(completionPayload(id: id, text: nil, delta: "", finish: nil,
-                                                           calls: [call], firstIndex: index))
+                                                           calls: [call], firstIndex: index, model: modelName))
                             }
                         }
                     }
@@ -923,7 +935,7 @@ final class HTTPHandler: ChannelInboundHandler {
                             // (strict clients then wait for it forever).
                             let finish = jsonData(completionPayload(
                                 id: id, text: nil, delta: "", finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens)))
+                            usage: (m.promptTokens, m.generatedTokens), model: modelName))
                             let tail = "data: " + (String(data: finish, encoding: .utf8) ?? "{}")
                                 + "\n\ndata: [DONE]\n\n"
                             var buf = channel.allocator.buffer(capacity: tail.utf8.count)
@@ -938,7 +950,7 @@ final class HTTPHandler: ChannelInboundHandler {
                         } else {
                             let data = jsonData(completionPayload(
                                 id: id, text: fullText, delta: nil, finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens), calls: calls))
+                                usage: (m.promptTokens, m.generatedTokens), calls: calls, model: modelName))
                             var head = HTTPResponseHead(version: .http1_1, status: .ok)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))
@@ -1034,7 +1046,8 @@ let bootstrap = ServerBootstrap(group: group)
     .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
     .childChannelInitializer { channel in
         channel.pipeline.configureHTTPServerPipeline().flatMap {
-            channel.pipeline.addHandler(HTTPHandler())
+            channel.pipeline.addHandler(HTTPHandler(
+                session: session, modelName: modelName, generationQueue: generationQueue))
         }
     }
 
