@@ -171,7 +171,7 @@ public final class SwiftletSession: @unchecked Sendable {
             try tokenizer.applyChatTemplate(
                 messages: messages, tools: tools, additionalContext: ["enable_thinking": false])
         }
-        assistantHeaderIds = Self.assistantHeaders.first { model.config.modelType.hasPrefix($0.key) }
+        assistantHeaderIds = Self.assistantHeaders.first { modelType.hasPrefix($0.key) }
             .map { tokenizer.encode(text: $0.value) } ?? []
         generator = TextGenerator(model: model)
         // When EOS is gated, greedy 80B can emit a marker such as
