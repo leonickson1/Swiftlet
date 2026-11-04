@@ -279,6 +279,15 @@ Loading every weight would take 41.8 GiB, more than the 24 GB Mac has.*
 fixed-size recurrent state, so there is no growing KV cache for those layers
 at any context length.
 
+Chat sessions reuse the live state when its fed token ids match the next
+prompt. They also keep one in-memory snapshot after the assistant header,
+before the think block, so a follow-up whose template re-renders that block
+can restore the matching prefix and prefill the remainder. Set
+`SWIFTLET_PREFIX_LOG=1` for the live and snapshot follow counts and escaped
+text at the stopping point; the full diagnostic is also in
+`lastMetrics.prefixReuse.reason`. `SWIFTLET_KV_PREFIX=0` disables both forms
+of reuse for a cold-prefill comparison.
+
 ## Five ways to use it
 
 Swiftlet is a library first:
