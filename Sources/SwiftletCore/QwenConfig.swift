@@ -110,6 +110,11 @@ public struct QwenConfig: Sendable {
             guard let v = text[key] as? Int else { throw Error.missingField(key) }
             return v
         }
+        func positiveInt(_ key: String) throws -> Int {
+            let v = try int(key)
+            guard v > 0 else { throw Error.invalidField("\(key) must be positive") }
+            return v
+        }
         func dbl(_ key: String, _ fallback: Double? = nil) throws -> Double {
             if let v = text[key] as? Double { return v }
             if let v = text[key] as? Int { return Double(v) }
@@ -119,41 +124,66 @@ public struct QwenConfig: Sendable {
 
         modelType = try Self.modelType(fromConfig: top)
         let isQwen35Family = modelType.hasPrefix("qwen3_5") || modelType.hasPrefix("qwen3_6") || isNested
-        hiddenSize = try int("hidden_size")
-        numHiddenLayers = try int("num_hidden_layers")
-        numAttentionHeads = try int("num_attention_heads")
-        numKeyValueHeads = try int("num_key_value_heads")
-        headDim = try int("head_dim")
-        rmsNormEps = try dbl("rms_norm_eps", 1e-6)
-        vocabSize = try int("vocab_size")
-        maxPositionEmbeddings = try int("max_position_embeddings")
-        guard maxPositionEmbeddings > 0 else {
-            throw Error.invalidField("max_position_embeddings must be positive")
+        hiddenSize = try positiveInt("hidden_size")
+        numHiddenLayers = try positiveInt("num_hidden_layers")
+        numAttentionHeads = try positiveInt("num_attention_heads")
+        numKeyValueHeads = try positiveInt("num_key_value_heads")
+        guard numAttentionHeads % numKeyValueHeads == 0 else {
+            throw Error.invalidField(
+                "num_attention_heads (\(numAttentionHeads)) must be a multiple of num_key_value_heads (\(numKeyValueHeads))"
+            )
         }
+        headDim = try positiveInt("head_dim")
+        rmsNormEps = try dbl("rms_norm_eps", 1e-6)
+        guard rmsNormEps > 0, rmsNormEps.isFinite else {
+            throw Error.invalidField("rms_norm_eps must be positive")
+        }
+        vocabSize = try positiveInt("vocab_size")
+        maxPositionEmbeddings = try positiveInt("max_position_embeddings")
         tieWordEmbeddings = (text["tie_word_embeddings"] as? Bool)
             ?? (top["tie_word_embeddings"] as? Bool) ?? false
         fullAttentionInterval = (text["full_attention_interval"] as? Int) ?? 4
+        guard fullAttentionInterval > 0 else {
+            throw Error.invalidField("full_attention_interval must be positive")
+        }
 
         // Rope: qwen3_5 keeps theta/partial factor inside rope_parameters.
         let ropeParams = text["rope_parameters"] as? [String: Any]
         if let rp = ropeParams {
             ropeTheta = (rp["rope_theta"] as? Double) ?? Double(rp["rope_theta"] as? Int ?? 10_000_000)
-            partialRotaryFactor = (rp["partial_rotary_factor"] as? Double) ?? 0.25
+            partialRotaryFactor = (rp["partial_rotary_factor"] as? Double)
+                ?? (rp["partial_rotary_factor"] as? Int).map(Double.init) ?? 0.25
         } else {
             ropeTheta = try dbl("rope_theta")
             partialRotaryFactor = try dbl("partial_rotary_factor", 0.25)
         }
+        guard ropeTheta > 0, ropeTheta.isFinite else {
+            throw Error.invalidField("rope_theta must be positive")
+        }
+        guard partialRotaryFactor > 0, partialRotaryFactor <= 1, partialRotaryFactor.isFinite else {
+            throw Error.invalidField("partial_rotary_factor must be in (0, 1]")
+        }
 
-        linearNumValueHeads = try int("linear_num_value_heads")
-        linearNumKeyHeads = try int("linear_num_key_heads")
-        linearKeyHeadDim = try int("linear_key_head_dim")
-        linearValueHeadDim = try int("linear_value_head_dim")
-        linearConvKernelDim = try int("linear_conv_kernel_dim")
+        linearNumValueHeads = try positiveInt("linear_num_value_heads")
+        linearNumKeyHeads = try positiveInt("linear_num_key_heads")
+        guard linearNumValueHeads % linearNumKeyHeads == 0 else {
+            throw Error.invalidField(
+                "linear_num_value_heads (\(linearNumValueHeads)) must be a multiple of linear_num_key_heads (\(linearNumKeyHeads))"
+            )
+        }
+        linearKeyHeadDim = try positiveInt("linear_key_head_dim")
+        linearValueHeadDim = try positiveInt("linear_value_head_dim")
+        linearConvKernelDim = try positiveInt("linear_conv_kernel_dim")
 
-        numExperts = try int("num_experts")
-        numExpertsPerTok = try int("num_experts_per_tok")
-        moeIntermediateSize = try int("moe_intermediate_size")
-        sharedExpertIntermediateSize = try int("shared_expert_intermediate_size")
+        numExperts = try positiveInt("num_experts")
+        numExpertsPerTok = try positiveInt("num_experts_per_tok")
+        guard numExpertsPerTok <= numExperts else {
+            throw Error.invalidField(
+                "num_experts_per_tok (\(numExpertsPerTok)) must not exceed num_experts (\(numExperts))"
+            )
+        }
+        moeIntermediateSize = try positiveInt("moe_intermediate_size")
+        sharedExpertIntermediateSize = try positiveInt("shared_expert_intermediate_size")
         // Absent-key default is FAMILY-SPECIFIC in mlx-lm: qwen3_5's
         // TextModelArgs defaults to true, qwen3_next's ModelArgs to false.
         // Qwen3.5/3.6 checkpoints omit the key and rely on that default;
