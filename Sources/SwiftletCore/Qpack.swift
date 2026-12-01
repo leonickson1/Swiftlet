@@ -163,12 +163,30 @@ public enum Qpack {
         }
 
         let layoutRelative = "packed_experts/layout.json"
-        let layout = try JSONDecoder().decode(
-            Layout.self, from: Data(contentsOf: containerDir.appendingPathComponent(layoutRelative)))
+        let layoutURL = containerDir.appendingPathComponent(layoutRelative)
+        guard fm.fileExists(atPath: layoutURL.path) else {
+            throw Error.missingFile(layoutRelative)
+        }
+        let layout = try JSONDecoder().decode(Layout.self, from: Data(contentsOf: layoutURL))
         let (perLayer, overflow) = layout.expertStride.multipliedReportingOverflow(by: layout.expertCount)
-        guard !overflow, perLayer > 0, layout.layerCount > 0 else {
+        guard layout.expertStride > 0, layout.expertCount > 0, layout.layerCount > 0, !overflow else {
             throw Error.layoutMismatch(
                 "\(layout.expertCount) experts × \(layout.expertStride)-byte stride × \(layout.layerCount) layers is not a container")
+        }
+        guard !layout.sections.isEmpty else {
+            throw Error.layoutMismatch("layout lists no expert sections")
+        }
+        guard layout.linearLayers.count == layout.layerCount else {
+            throw Error.layoutMismatch(
+                "linearLayers has \(layout.linearLayers.count) entries; layout promises \(layout.layerCount) layers")
+        }
+        for section in layout.sections {
+            guard section.offset >= 0, section.size > 0,
+                  section.offset <= layout.expertStride,
+                  section.size <= layout.expertStride - section.offset else {
+                throw Error.layoutMismatch(
+                    "section \(section.name) (\(section.offset)..<\(section.offset)+\(section.size)) exceeds expert stride \(layout.expertStride)")
+            }
         }
         for layer in 0..<layout.layerCount {
             let relative = String(format: "packed_experts/layer_%02d.bin", layer)
