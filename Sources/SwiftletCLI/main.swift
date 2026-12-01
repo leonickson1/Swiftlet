@@ -299,18 +299,6 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
     }
 }
 
-/// EOS ids from generation_config.json / config.json (int or array).
-func eosTokenIDs(_ url: URL) -> Set<Int> {
-    var eos = Set<Int>()
-    for name in ["generation_config.json", "config.json"] {
-        guard let data = FileManager.default.contents(atPath: url.appendingPathComponent(name).path),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-        if let v = obj["eos_token_id"] as? Int { eos.insert(v) }
-        if let vs = obj["eos_token_id"] as? [Int] { eos.formUnion(vs) }
-    }
-    return eos
-}
-
 /// End-to-end text generation on the CPU reference runtime.
 func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawIds: [Int]?) async throws {
     let url = URL(fileURLWithPath: modelDir)
@@ -327,7 +315,7 @@ func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawI
         ids = tokenizer!.encode(text: prompt)
     }
 
-    let eos = eosTokenIDs(url)
+    let eos = TextGenerator.eosTokenIds(modelDir: url)
 
     // Same admission as TextGenerator/SwiftletSession: the model rejects an
     // oversized prompt itself, but the output request must be clamped here or

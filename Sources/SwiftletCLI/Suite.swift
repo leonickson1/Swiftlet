@@ -104,7 +104,7 @@ func runSuite(
     let tokenizer: Tokenizer? = needsTokenizer ? try await AutoTokenizer.from(modelFolder: url) : nil
     let model = try loadInferenceModel(url)
     let metal = model as? QwenMetalModel
-    let eos = eosTokenIDs(url)
+    let eos = TextGenerator.eosTokenIds(modelDir: url)
 
     var tracer: StepTracer?
     if let tracePath {

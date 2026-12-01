@@ -337,4 +337,43 @@ import Testing
         #expect(model.legacyCalls == 0)
         #expect(model.observedCancellation)
     }
+
+    @Test func eosTokenIdsReadsNestedTextConfigAndMergesFiles() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftlet-eos-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Multimodal Qwen3.5/3.6 layout: eos_token_id nested under text_config only.
+        let scalarConfig = """
+        {
+          "model_type": "qwen3_5_moe",
+          "text_config": {
+            "model_type": "qwen3_5",
+            "eos_token_id": 248044
+          }
+        }
+        """
+        try Data(scalarConfig.utf8).write(to: dir.appendingPathComponent("config.json"))
+        #expect(TextGenerator.eosTokenIds(modelDir: dir) == [248044])
+
+        // Nested array form in config.json merged with generation_config.json.
+        let arrayConfig = """
+        {
+          "model_type": "qwen3_6_moe",
+          "text_config": {
+            "model_type": "qwen3_6",
+            "eos_token_id": [248044, 248046]
+          }
+        }
+        """
+        try Data(arrayConfig.utf8).write(to: dir.appendingPathComponent("config.json"))
+        let genConfig = """
+        {
+          "eos_token_id": [151645, 248044]
+        }
+        """
+        try Data(genConfig.utf8).write(to: dir.appendingPathComponent("generation_config.json"))
+        #expect(TextGenerator.eosTokenIds(modelDir: dir) == [151645, 248044, 248046])
+    }
 }
