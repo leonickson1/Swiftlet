@@ -42,6 +42,12 @@ public final class SwiftletSession: @unchecked Sendable {
         /// prefixes are held across token boundaries, so split stop strings do
         /// not leak into a streamed response.
         public var stopSequences: [String] = []
+        /// Seeds the sampler's randomness for this request. Nil (the default)
+        /// keeps the system RNG; set, two generations with the same prompt,
+        /// options and seed pick the same tokens. Only the sampler draw is
+        /// seeded — everything else in the pick (penalties, the n-gram guard)
+        /// is already a deterministic function of the history.
+        public var seed: UInt64?
         public init() {}
         public static var greedy: GenerationOptions {
             var o = GenerationOptions()
@@ -440,11 +446,35 @@ public final class SwiftletSession: @unchecked Sendable {
         return banned
     }
 
+    /// The sampler's randomness for one request: the system RNG by default, a
+    /// SplitMix64 stream when the request supplied a seed. One instance lives
+    /// for the whole generation, so each draw advances the seeded stream.
+    struct SamplerRNG: RandomNumberGenerator {
+        /// SplitMix64: tiny, well-distributed, and stable across releases —
+        /// the same seed must pick the same tokens next month too.
+        private var state: UInt64?
+        init(seed: UInt64?) { state = seed }
+        mutating func next() -> UInt64 {
+            guard var s = state else {
+                var system = SystemRandomNumberGenerator()
+                return system.next()
+            }
+            s &+= 0x9E37_79B9_7F4A_7C15
+            state = s
+            var z = s
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
     /// One sampled token. Presence penalty pushes down everything generated
     /// so far; top-k/top-p/temperature otherwise standard. `generated` is the
     /// ordered history, used only for the no-repeat-n-gram loop guard.
+    /// `rng` is the request's randomness source (see `SamplerRNG`).
     private func sample(_ logitsIn: [Float], options: GenerationOptions,
-                        generated: [Int], seen: [Int: Int], banEOS: Bool) -> Int {
+                        generated: [Int], seen: [Int: Int], banEOS: Bool,
+                        rng: inout SamplerRNG) -> Int {
         var logits = logitsIn
         for t in suppressedIds { logits[t] = -.infinity }
         if banEOS {
@@ -494,7 +524,7 @@ public final class SwiftletSession: @unchecked Sendable {
             probs = Array(probs.prefix(cut))
             sum = probs.reduce(0, +)
         }
-        var r = Float.random(in: 0..<1) * sum
+        var r = Float.random(in: 0..<1, using: &rng) * sum
         for i in 0..<probs.count {
             r -= probs[i]
             if r <= 0 { return top[i].0 }
@@ -571,6 +601,7 @@ public final class SwiftletSession: @unchecked Sendable {
                     var firstTokenAt: Date?
                     var generated: [Int] = []
                     var generatedCounts: [Int: Int] = [:]
+                    var samplerRNG = SamplerRNG(seed: options.seed)
                     var stopFilter = StopSequenceFilter(stopSequences: options.stopSequences)
                     var matchedTextStop = false
                     var prefillDone = start
@@ -609,7 +640,8 @@ public final class SwiftletSession: @unchecked Sendable {
                                 && (tail || eosIsTop || generated.count >= 300)
                             let best = self.sample(
                                 logits, options: options, generated: generated,
-                                seen: generatedCounts, banEOS: !eosAllowed
+                                seen: generatedCounts, banEOS: !eosAllowed,
+                                rng: &samplerRNG
                             )
                             if self.generator.eosTokens.contains(best) {
                                 finishReason = .stop
