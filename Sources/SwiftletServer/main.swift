@@ -105,7 +105,7 @@ func flag(_ name: String) -> String? {
     return cliArgs[i + 1]
 }
 guard let modelPath = flag("--model") else {
-    print("usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]")
+    print("usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2] [--no-startup-fill]")
     exit(2)
 }
 let port = Int(flag("--port") ?? "8080") ?? 8080
@@ -126,6 +126,14 @@ FileHandle.standardError.write(Data(String(
     format: "memory-pressure source registered (warning/critical shrink the expert cache to %.2f GB, normal restores %.2f GB)\n",
     min(SwiftletSession.pressureShrinkGB, session.cacheBudgetGB), session.cacheBudgetGB
 ).utf8))
+// Fill the expert cache's free slots before the first request arrives, in
+// container order, yielding to any request that does: cold first turns were
+// paying every expert read. Off with --no-startup-fill.
+if cliArgs.contains("--no-startup-fill") {
+    FileHandle.standardError.write(Data("startup cache fill: off (--no-startup-fill)\n".utf8))
+} else {
+    session.startStartupCacheFill()
+}
 let modelName: String = {
     let configURL = modelURL.appendingPathComponent("config.json")
     if let cfg = try? JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any],

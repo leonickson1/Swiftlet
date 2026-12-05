@@ -385,32 +385,107 @@ public final class ExpertCache {
         slotFreq[s] = 0
     }
 
+    // MARK: - Startup fill
+
+    /// A position in the container's (layer, expert) sequence in file order —
+    /// layer-major, expert index ascending, the order the blobs lie on disk.
+    struct FillCursor: Sendable, Equatable {
+        var layer = 0
+        var expert = 0
+    }
+
+    /// Expert blobs admitted by `startupFill`.
+    public private(set) var startupFilled = 0
+
+    /// Fills free slots with the blobs at `cursor` onward, at most `count`
+    /// and never past the current layer (the reader's batch unit), reading
+    /// synchronously. Returns the cursor to continue from, or nil when the
+    /// container is exhausted or the cache is full — the caller's signal to
+    /// stop for good.
+    ///
+    /// NEVER evicts: only grow-on-demand and already-free slots are used, so
+    /// the engine's residents are untouched, and a full cache ends the fill
+    /// rather than displacing anything. Admitted blobs enter the demoted
+    /// band (far below every normally-used slot), so real traffic evicts
+    /// startup fills first; a later hit promotes them like any resident.
+    /// Resident keys are skipped, not re-read. The caller provides the
+    /// yielding between calls (small batches between engine requests).
+    func startupFill(from cursor: FillCursor, count: Int) throws -> FillCursor? {
+        reapFinishedPrefetches()
+        let layerCount = reader.layout.layerCount
+        let expertCount = reader.layout.expertCount
+        let layer = cursor.layer
+        guard layer < layerCount, count > 0 else { return nil }
+        var c = cursor
+        var fills: [(slot: Int, expert: Int)] = []
+        var cacheFull = false
+        while fills.count < count, c.layer == layer {
+            let k = key(c.layer, c.expert)
+            if keyToSlot[k] == nil {
+                guard let s = grownSlot() ?? slotKey.firstIndex(of: -1) else {
+                    cacheFull = true
+                    break
+                }
+                slotKey[s] = k
+                keyToSlot[k] = s
+                slotLastUse[s] = tick - Self.demotedOffset
+                slotFreq[s] = freq[k, default: 0]
+                fills.append((slot: s, expert: c.expert))
+            }
+            c.expert += 1
+            if c.expert >= expertCount {
+                c.expert = 0
+                c.layer += 1
+            }
+        }
+        if !fills.isEmpty {
+            do {
+                let requests = fills.map { (expert: $0.expert, into: slots[$0.slot].contents()) }
+                try reader.readExperts(layer: layer, requests)
+                startupFilled += fills.count
+            } catch {
+                // Nothing read is trustworthy after a failure: free the
+                // batch's slots so no key points at bytes that never landed.
+                for fill in fills { release(slot: fill.slot) }
+                throw error
+            }
+        }
+        if cacheFull || c.layer >= layerCount { return nil }
+        return c
+    }
+
     /// Victim per `policy` (LFU with recency tie-break, or LRU);
     /// grow-on-demand, then free slots, then eviction.
     private func slotForFill(excluding: Set<Int>) throws -> Int {
-        if slots.count < maxSlots {
-            guard let b = device.makeBuffer(length: stride, options: .storageModeShared) else {
-                // Treat an allocator refusal as the discovered physical cap;
-                // repeated retries on every cache miss only make pressure worse.
-                maxSlots = slots.count
-                return try existingSlot(excluding: excluding)
-            }
-            // Never undercharge a resource even if a Metal implementation
-            // reports an unexpected value smaller than the requested length.
-            let charge = max(stride, b.allocatedSize)
-            if physicalBudget.reserve(charge) {
-                slots.append(b)
-                slotKey.append(-1)
-                slotFreq.append(0)
-                slotLastUse.append(0)
-                return slots.count - 1
-            }
-            // Resource rounding made the physical capacity smaller than the
-            // logical estimate. Remember the discovered cap so every miss
-            // does not allocate and immediately discard another buffer.
-            maxSlots = slots.count
-        }
+        if let grown = grownSlot() { return grown }
         return try existingSlot(excluding: excluding)
+    }
+
+    /// Grow-on-demand half of `slotForFill`: a newly allocated slot within
+    /// the budget, or nil at the (possibly just discovered) physical cap.
+    private func grownSlot() -> Int? {
+        guard slots.count < maxSlots else { return nil }
+        guard let b = device.makeBuffer(length: stride, options: .storageModeShared) else {
+            // Treat an allocator refusal as the discovered physical cap;
+            // repeated retries on every cache miss only make pressure worse.
+            maxSlots = slots.count
+            return nil
+        }
+        // Never undercharge a resource even if a Metal implementation
+        // reports an unexpected value smaller than the requested length.
+        let charge = max(stride, b.allocatedSize)
+        if physicalBudget.reserve(charge) {
+            slots.append(b)
+            slotKey.append(-1)
+            slotFreq.append(0)
+            slotLastUse.append(0)
+            return slots.count - 1
+        }
+        // Resource rounding made the physical capacity smaller than the
+        // logical estimate. Remember the discovered cap so every miss
+        // does not allocate and immediately discard another buffer.
+        maxSlots = slots.count
+        return nil
     }
 
     private func existingSlot(excluding: Set<Int>) throws -> Int {

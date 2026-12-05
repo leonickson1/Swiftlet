@@ -338,6 +338,52 @@ public final class SwiftletSession: @unchecked Sendable {
         }
     }
 
+    // MARK: - Startup cache fill
+
+    /// Starts a background fill of the expert cache's free slots in container
+    /// file order, so first turns stop paying cold expert reads. One small
+    /// batch per generation-queue block: a request that arrives runs between
+    /// batches, so the engine always wins, and the fill itself never evicts a
+    /// resident expert (a full cache ends it). Filled blobs rank below every
+    /// normally-used slot, so real traffic evicts them first. No-op on models
+    /// without an expert cache. Call once, after init.
+    public func startStartupCacheFill(batchExperts: Int = 8) {
+        guard (model as? QwenMetalModel)?.expertCache != nil else { return }
+        print("[SwiftletSession] startup cache fill: begins "
+              + "(batches of \(max(1, batchExperts)); engine requests take priority)")
+        scheduleFillStep(cursor: ExpertCache.FillCursor(), batch: max(1, batchExperts))
+    }
+
+    private func scheduleFillStep(cursor: ExpertCache.FillCursor, batch: Int) {
+        generationQueue.async { [weak self] in
+            guard let self else { return }
+            // A pressure resize replaces the cache object (idle resizes run
+            // off this queue under genLock, so the lock also keeps a resize
+            // out of a running batch). Re-resolving each step follows the
+            // replacement; the cursor continues and residents are skipped.
+            self.genLock.lock()
+            guard let cache = (self.model as? QwenMetalModel)?.expertCache else {
+                self.genLock.unlock()
+                return
+            }
+            let next: ExpertCache.FillCursor?
+            do {
+                next = try cache.startupFill(from: cursor, count: batch)
+            } catch {
+                self.genLock.unlock()
+                print("[SwiftletSession] startup cache fill: stopped (\(error))")
+                return
+            }
+            let filled = cache.startupFilled
+            self.genLock.unlock()
+            guard let next else {
+                print("[SwiftletSession] startup cache fill: done (\(filled) blobs)")
+                return
+            }
+            self.scheduleFillStep(cursor: next, batch: batch)
+        }
+    }
+
     private func beginGeneration() {
         genLock.lock()
         generationActive = true
