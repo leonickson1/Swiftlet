@@ -132,6 +132,14 @@ let modelName: String = {
        let t = cfg["model_type"] as? String { return t }
     return "swiftlet"
 }()
+// OpenAI SDKs now send system prompts as the `developer` role. A chat template
+// whose source never names that role silently drops the message or renders a
+// role the model never saw; for those checkpoints developer messages are
+// folded to `system`. A template that does name `developer` gets the role
+// untouched.
+let foldDeveloperRole: Bool = !templateNamesDeveloperRole(
+    tokenizerConfig: (try? Data(contentsOf: modelURL.appendingPathComponent("tokenizer_config.json"))) ?? Data()
+)
 // One request at a time: the session mutates shared conversation state.
 let generationQueue = DispatchQueue(label: "swiftlet.generation")
 
@@ -344,6 +352,32 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     }
 }
 
+/// Whether a chat template's source names the `developer` role. HF
+/// `tokenizer_config.json` carries `chat_template` as one string or as a list
+/// of named templates; a mention in any of them counts. Unreadable or absent
+/// config reads as "does not name it" (the fold is the safe direction: the
+/// role's content survives as system instructions).
+@Sendable func templateNamesDeveloperRole(tokenizerConfig: Data) -> Bool {
+    guard let cfg = try? JSONSerialization.jsonObject(with: tokenizerConfig) as? [String: Any]
+    else { return false }
+    if let template = cfg["chat_template"] as? String { return template.contains("developer") }
+    if let list = cfg["chat_template"] as? [[String: Any]] {
+        return list.contains { ($0["template"] as? String)?.contains("developer") == true }
+    }
+    return false
+}
+
+/// The role/content pairs handed to the session. When the checkpoint's own
+/// template does not name the `developer` role, developer messages fold to
+/// `system` before rendering — and therefore also before the warm-conversation
+/// prefix comparison, so a folded turn still extends its own conversation.
+@Sendable func chatMessages(_ request: ChatRequest, foldDeveloperRole fold: Bool) -> [[String: String]] {
+    request.messages.map {
+        ["role": fold && $0.role == "developer" ? "system" : $0.role,
+         "content": $0.content.text]
+    }
+}
+
 final class HTTPHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
@@ -434,7 +468,7 @@ final class HTTPHandler: ChannelInboundHandler {
             respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
             return
         }
-        let messages = request.messages.map { ["role": $0.role, "content": $0.content.text] }
+        let messages = chatMessages(request, foldDeveloperRole: foldDeveloperRole)
         let maxNew: Int
         do {
             maxNew = try requestedMaxNew(request)
