@@ -118,6 +118,19 @@ FileHandle.standardError.write(Data("loading model + tokenizer...\n".utf8))
 // (The CPU model reader cannot serve containers: their experts are not in
 // model.safetensors.)
 let session = try await SwiftletSession(modelDir: modelURL, cacheBudgetGB: cacheGB)
+// Numeric room check beside the event-level monitor below: the measured
+// available memory is logged once at startup, and a budget larger than the
+// room gets one named warning. The operator's explicit --cache-gb always wins.
+if let hostMemory = HostMemory.probe() {
+    FileHandle.standardError.write(Data(String(
+        format: "host memory: %.2f GB total, %.2f GB available\n",
+        Double(hostMemory.totalBytes) / Double(1 << 30),
+        Double(hostMemory.availableBytes) / Double(1 << 30)).utf8))
+    if let warning = HostMemory.budgetAssessment(
+        budgetBytes: Int(cacheGB * Double(1 << 30)), probe: hostMemory) {
+        FileHandle.standardError.write(Data((warning + "\n").utf8))
+    }
+}
 // OS memory pressure: warning/critical shrink the expert cache to the valve,
 // normal restores --cache-gb. The monitor must outlive every request, so it
 // is a top-level global like the session.
