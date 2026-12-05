@@ -23,6 +23,7 @@ swiftlet-server --model "$MODEL" --port 8080 --cache-gb 2
 | `--model-name` | Directory name without `.qpack` | ID reported by `/v1/models` and in every chat response. A blank value exits with status 2. |
 | `--port` | `8080` | Integer from 1 through 65535. |
 | `--cache-gb` | `2` | Expert cache budget in GiB. Accepts a positive number up to 8e9. Other weights and the KV cache also use memory. |
+| `--no-startup-fill` | Off | Takes no value. Skips filling free expert cache slots from the SSD after loading. Without it, the fill runs in the background and requests take priority. |
 
 Pass each flag and its value as separate arguments. The first value wins
 for repeated flags. `-h`, `--help` and `--version` print and exit.

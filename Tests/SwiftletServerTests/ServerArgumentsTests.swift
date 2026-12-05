@@ -48,6 +48,18 @@ import Testing
         #expect(servedModelID(for: directory, override: "team/other.qpack") == "team/other.qpack")
     }
 
+    @Test func startupFillSwitchTakesNoValue() throws {
+        try validateServerFlags(["--no-startup-fill"])
+        try validateServerFlags(["--no-startup-fill", "--model", "local.qpack", "--port", "9000"])
+        try validateServerFlags(["--model", "local.qpack", "--no-startup-fill"])
+        #expect(throws: ServerArgumentError.unknownFlag("off")) {
+            try validateServerFlags(["--model", "local.qpack", "--no-startup-fill", "off"])
+        }
+        #expect(throws: ServerArgumentError.missingValue("--model")) {
+            try validateServerFlags(["--model", "--no-startup-fill"])
+        }
+    }
+
     @Test func unknownFlagCannotBeSwallowedAsAValue() {
         #expect(throws: ServerArgumentError.unknownFlag("--cache_gb")) {
             try validateServerFlags(["--model", "--cache_gb", "4"])

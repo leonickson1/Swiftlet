@@ -15,13 +15,15 @@ enum ServerArgumentError: Error, Equatable, CustomStringConvertible {
 /// Validate the flag names before reading values or loading the model.
 /// The existing numeric flag parser remains responsible for ranges and types.
 func validateServerFlags(_ arguments: ArraySlice<String>) throws {
-    let known = ["--model", "--model-name", "--port", "--cache-gb"]
+    let valued = ["--model", "--model-name", "--port", "--cache-gb"]
+    let switches = ["--no-startup-fill"]
     var args = arguments.makeIterator()
     while let flag = args.next() {
-        guard known.contains(flag) else { throw ServerArgumentError.unknownFlag(flag) }
+        if switches.contains(flag) { continue }
+        guard valued.contains(flag) else { throw ServerArgumentError.unknownFlag(flag) }
         guard let value = args.next() else { throw ServerArgumentError.missingValue(flag) }
         if value.hasPrefix("--") {
-            if !known.contains(value) { throw ServerArgumentError.unknownFlag(value) }
+            if !(valued + switches).contains(value) { throw ServerArgumentError.unknownFlag(value) }
             throw ServerArgumentError.missingValue(flag)
         }
         if flag == "--model-name", value.allSatisfy(\.isWhitespace) {
