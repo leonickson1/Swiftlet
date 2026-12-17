@@ -49,6 +49,9 @@ public final class Checkpoint {
         case missingConfig(String)
         /// `config.json` exists but cannot be read as a JSON object.
         case malformedConfig(path: String, reason: String)
+        /// `model.safetensors.index.json` exists but cannot be read as a valid
+        /// sharded weight map.
+        case malformedIndex(path: String, reason: String)
         /// The checkpoint's quantization is declared by Hugging Face or NVIDIA
         /// ModelOpt metadata and not by an mlx-lm `quantization` block:
         /// `source` is where it was found (`config.json quantization_config`,
@@ -70,6 +73,8 @@ public final class Checkpoint {
                     + "model.safetensors.index.json, and the tokenizer files; copy them from the source)"
             case .malformedConfig(let path, let reason):
                 return "config.json at \(path) is not a JSON object (\(reason))"
+            case .malformedIndex(let path, let reason):
+                return "model.safetensors.index.json at \(path) is invalid (\(reason))"
             case .hfQuantizedCheckpoint(let source, let algorithm):
                 return "\(source) declares a Hugging Face / ModelOpt quantization (\(algorithm)) and config.json "
                     + "has no mlx-lm \"quantization\" block: the weights are not in the mlx-lm affine layout "
@@ -131,6 +136,12 @@ public final class Checkpoint {
         }
         for (module, spec) in overrides.sorted(by: { $0.key < $1.key }) where spec.mode != affineMode {
             throw Error.unsupportedQuantMode(mode: spec.mode, module: module)
+        }
+        if let d = defQuant, d.groupSize <= 0 {
+            throw Error.badShape("quantization: group_size must be positive (got \(d.groupSize))")
+        }
+        for (module, spec) in overrides.sorted(by: { $0.key < $1.key }) where spec.groupSize <= 0 {
+            throw Error.badShape("\(module): group_size must be positive (got \(spec.groupSize))")
         }
         return (defQuant, overrides)
     }
@@ -279,6 +290,34 @@ public final class Checkpoint {
         }
     }
 
+    /// Parses a `model.safetensors.index.json` payload into a non-empty
+    /// `tensor -> shard filename` map, refusing malformed or empty indexes by
+    /// name instead of silently falling back to single-file `model.safetensors`.
+    public static func parseShardIndex(data: Data, path: String = "model.safetensors.index.json") throws
+        -> [String: String] {
+        let object: Any
+        do { object = try JSONSerialization.jsonObject(with: data) } catch {
+            throw Error.malformedIndex(path: path, reason: "invalid JSON: \(error.localizedDescription)")
+        }
+        guard let index = object as? [String: Any] else {
+            throw Error.malformedIndex(path: path, reason: "the top level is not an object")
+        }
+        guard let weightMap = index["weight_map"] as? [String: String] else {
+            throw Error.malformedIndex(path: path, reason: "missing or invalid weight_map object")
+        }
+        guard !weightMap.isEmpty else {
+            throw Error.malformedIndex(path: path, reason: "weight_map is empty")
+        }
+        for (tensor, fileName) in weightMap.sorted(by: { $0.key < $1.key }) {
+            guard !tensor.isEmpty, !fileName.isEmpty else {
+                throw Error.malformedIndex(
+                    path: path,
+                    reason: "weight_map contains an empty tensor name or shard filename")
+            }
+        }
+        return weightMap
+    }
+
     public init(dir: URL) throws {
         self.dir = dir
 
@@ -296,17 +335,20 @@ public final class Checkpoint {
         quantOverrides = quant.overrides
 
         let indexURL = dir.appendingPathComponent("model.safetensors.index.json")
-        if FileManager.default.fileExists(atPath: indexURL.path),
-           let index = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as? [String: Any],
-           let weightMap = index["weight_map"] as? [String: String] {
+        if FileManager.default.fileExists(atPath: indexURL.path) {
+            let indexData: Data
+            do { indexData = try Data(contentsOf: indexURL) } catch {
+                throw Error.malformedIndex(path: indexURL.path, reason: "cannot read: \(error.localizedDescription)")
+            }
+            let weightMap = try Self.parseShardIndex(data: indexData, path: indexURL.path)
             var fileIndex: [String: Int] = [:]
+            for fileName in Set(weightMap.values).sorted() {
+                fileIndex[fileName] = files.count
+                let url = dir.appendingPathComponent(fileName)
+                files.append(try SafetensorsFile(url: url))
+                fileURLs.append(url)
+            }
             for (tensor, fileName) in weightMap {
-                if fileIndex[fileName] == nil {
-                    fileIndex[fileName] = files.count
-                    let url = dir.appendingPathComponent(fileName)
-                    files.append(try SafetensorsFile(url: url))
-                    fileURLs.append(url)
-                }
                 tensorToFile[tensor] = fileIndex[fileName]!
             }
         } else {
@@ -379,6 +421,10 @@ public final class Checkpoint {
         return Self.quantSpec(for: path, default: defaultQuant, overrides: quantOverrides)
     }
 
+    private static func matchesComponentSuffix(_ full: String, suffix: String) -> Bool {
+        !full.isEmpty && !suffix.isEmpty && (full == suffix || full.hasSuffix("." + suffix))
+    }
+
     /// The spec a quantized module resolves to under a parsed quantization
     /// block: the most specific override suffix (config keys omit shard
     /// prefixes), else the default. `quantSpec(for:)` applies it to an opened
@@ -386,10 +432,60 @@ public final class Checkpoint {
     /// fetched before any shard is read.
     public static func quantSpec(for path: String, default defaultQuant: QuantSpec?,
                                  overrides: [String: QuantSpec]) -> QuantSpec? {
-        for (key, spec) in overrides where path.hasSuffix(key) || key.hasSuffix(path) {
-            return spec
+        guard !path.isEmpty else { return defaultQuant }
+        if let exact = overrides[path] { return exact }
+
+        // A config key carrying a leading shard/container prefix (e.g.
+        // `language_model.model.layers.0.mlp.gate` for `model.layers.0.mlp.gate`)
+        // matches all components of `path`; prefer the minimal extra prefix
+        // deterministically.
+        var bestPrefixed: (key: String, spec: QuantSpec)? = nil
+        for (key, spec) in overrides where Self.matchesComponentSuffix(key, suffix: path) {
+            if let cur = bestPrefixed {
+                if key.count < cur.key.count || (key.count == cur.key.count && key < cur.key) {
+                    bestPrefixed = (key, spec)
+                }
+            } else {
+                bestPrefixed = (key, spec)
+            }
         }
+        if let bestPrefixed { return bestPrefixed.spec }
+
+        // Otherwise match the most specific `.`-delimited override suffix of `path`
+        // (e.g. `model.layers.0.mlp.gate` over `mlp.gate`, without letting `gate`
+        // match `shared_expert_gate` or `0.mlp.gate` match `10.mlp.gate`).
+        var bestSuffix: (key: String, spec: QuantSpec)? = nil
+        for (key, spec) in overrides where Self.matchesComponentSuffix(path, suffix: key) {
+            if let cur = bestSuffix {
+                if key.count > cur.key.count || (key.count == cur.key.count && key < cur.key) {
+                    bestSuffix = (key, spec)
+                }
+            } else {
+                bestSuffix = (key, spec)
+            }
+        }
+        if let bestSuffix { return bestSuffix.spec }
+
         return defaultQuant
+    }
+
+    private static func flattenedRowCount(for shape: [Int], tensor: String) throws -> Int {
+        var totalRows = 1
+        for dim in shape.dropLast() {
+            guard dim >= 0 else { throw Error.badShape(tensor) }
+            let (product, overflow) = totalRows.multipliedReportingOverflow(by: dim)
+            guard !overflow else { throw Error.badShape(tensor) }
+            totalRows = product
+        }
+        return totalRows
+    }
+
+    private static func elementCount(of info: SafetensorsFile.TensorInfo, tensor: String) throws -> Int {
+        guard let perElem = SafetensorsFile.bytesPerElement(info.dtype),
+              info.byteRange.count % perElem == 0 else {
+            throw Error.badShape(tensor)
+        }
+        return info.byteRange.count / perElem
     }
 
     /// Dequantized (or plain) weights for a linear/embedding module `path`,
@@ -410,7 +506,17 @@ public final class Checkpoint {
             return try dequantized(path, rowRange: rowRange)
         }
         let (f, wName) = try fileAndName(path + ".weight")
-        let rowLen = try f.info(wName).shape.last!
+        let wInfo = try f.info(wName)
+        let shape = wInfo.shape
+        guard let rowLen = shape.last, rowLen >= 0 else { throw Error.badShape(wName) }
+        let totalRows = try Self.flattenedRowCount(for: shape, tensor: wName)
+        guard rowRange.lowerBound >= 0, rowRange.upperBound <= totalRows else {
+            throw Error.badShape("\(wName): rowRange \(rowRange) out of bounds for \(totalRows) rows")
+        }
+        let (expectedElems, elemsOverflow) = totalRows.multipliedReportingOverflow(by: rowLen)
+        guard !elemsOverflow, try Self.elementCount(of: wInfo, tensor: wName) == expectedElems else {
+            throw Error.badShape(wName)
+        }
         return try f.floats(wName, elementRange: rowRange.lowerBound * rowLen..<rowRange.upperBound * rowLen)
     }
 
@@ -433,28 +539,61 @@ public final class Checkpoint {
             throw Error.unsupportedQuantMode(mode: spec.mode, module: path)
         }
         guard spec.bits == 4 || spec.bits == 8 else { throw Error.unsupportedBits(spec.bits) }
+        guard spec.groupSize > 0 else {
+            throw Error.badShape("\(path): group_size must be positive (got \(spec.groupSize))")
+        }
         let perWord = 32 / spec.bits
         let mask = UInt32((1 << spec.bits) - 1)
 
         let (f, wName) = try fileAndName(path + ".weight")
         let wInfo = try f.info(wName)
         let shape = wInfo.shape
-        guard let packedCols = shape.last else { throw Error.badShape(wName) }
-        let logicalCols = packedCols * perWord
-        let totalRows = shape.dropLast().reduce(1, *)
+        guard let packedCols = shape.last, packedCols >= 0 else { throw Error.badShape(wName) }
+        let (logicalCols, logicalColsOverflow) = packedCols.multipliedReportingOverflow(by: perWord)
+        guard !logicalColsOverflow else { throw Error.badShape(wName) }
+        guard logicalCols % spec.groupSize == 0 else {
+            throw Error.badShape("\(wName): logical width \(logicalCols) is not divisible by group_size \(spec.groupSize)")
+        }
+        let totalRows = try Self.flattenedRowCount(for: shape, tensor: wName)
         let rows = rowRange ?? 0..<totalRows
+        guard rows.lowerBound >= 0, rows.upperBound <= totalRows else {
+            throw Error.badShape("\(wName): rowRange \(rows) out of bounds for \(totalRows) rows")
+        }
 
-        let packed = try f.uint32s(wName, elementRange: rows.lowerBound * packedCols..<rows.upperBound * packedCols)
         let groupsPerRow = logicalCols / spec.groupSize
+        let (expectedWeightElems, weightElemsOverflow) = totalRows.multipliedReportingOverflow(by: packedCols)
+        let (expectedGroupElems, groupElemsOverflow) = totalRows.multipliedReportingOverflow(by: groupsPerRow)
+        guard !weightElemsOverflow, !groupElemsOverflow else { throw Error.badShape(wName) }
+        guard try Self.elementCount(of: wInfo, tensor: wName) == expectedWeightElems else {
+            throw Error.badShape("\(wName): element count does not match shape \(shape)")
+        }
+
         // Scales/biases can land in a different shard than the weight when a
         // module straddles a shard boundary — resolve each independently.
         let (sf, sName) = try fileAndName(path + ".scales")
         let (bf, bName) = try fileAndName(path + ".biases")
+        let sInfo = try sf.info(sName)
+        let bInfo = try bf.info(bName)
+        let sCount = try Self.elementCount(of: sInfo, tensor: sName)
+        guard sInfo.shape.last == groupsPerRow, sCount == expectedGroupElems else {
+            throw Error.badShape(
+                "\(sName): expected \(expectedGroupElems) elements (last dim \(groupsPerRow)) for \(wName) with group_size \(spec.groupSize), got shape \(sInfo.shape)")
+        }
+        let bCount = try Self.elementCount(of: bInfo, tensor: bName)
+        guard bInfo.shape.last == groupsPerRow, bCount == expectedGroupElems else {
+            throw Error.badShape(
+                "\(bName): expected \(expectedGroupElems) elements (last dim \(groupsPerRow)) for \(wName) with group_size \(spec.groupSize), got shape \(bInfo.shape)")
+        }
+
+        let rowCount = rows.count
+        let (outCount, outCountOverflow) = rowCount.multipliedReportingOverflow(by: logicalCols)
+        guard !outCountOverflow else { throw Error.badShape(wName) }
+
+        let packed = try f.uint32s(wName, elementRange: rows.lowerBound * packedCols..<rows.upperBound * packedCols)
         let scales = try sf.floats(sName, elementRange: rows.lowerBound * groupsPerRow..<rows.upperBound * groupsPerRow)
         let biases = try bf.floats(bName, elementRange: rows.lowerBound * groupsPerRow..<rows.upperBound * groupsPerRow)
 
-        let rowCount = rows.count
-        var out = [Float](repeating: 0, count: rowCount * logicalCols)
+        var out = [Float](repeating: 0, count: outCount)
         out.withUnsafeMutableBufferPointer { o in
             for r in 0..<rowCount {
                 for w in 0..<packedCols {
