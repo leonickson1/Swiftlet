@@ -75,6 +75,35 @@ public final class QwenCPUModel {
     struct AttnWeights {
         var qProj, kProj, vProj, oProj: [Float]
         var qNorm, kNorm: [Float]
+        /// Qwen4 sparse attention: the indexer that picks key blocks.
+        var indexer: IndexerWeights?
+    }
+
+    /// Qwen4 QSA indexer: one projection for its query heads and its single
+    /// shared key head, and the norms of each.
+    struct IndexerWeights {
+        var qkProj: [Float]
+        var qNorm, kNorm: [Float]
+    }
+
+    /// Qwen4 gated residual: normalizes the streams, mixes them into one
+    /// sublayer input through a low-rank gate, and (when `down` has more
+    /// than `hcLowRank` rows) weighs how the sublayer output joins each stream.
+    struct HyperMix {
+        var norm: [Float]
+        var down: [Float]
+        var downRows: Int
+        var up: [Float]
+    }
+
+    /// Qwen4 n-gram embedding (PLE) block.
+    struct PLEWeights {
+        var hash: NGramHash
+        /// Head h's table is `tablePrefix + "\(h)"`, read a row at a time.
+        var tablePrefix: String
+        var keyProj, valueProj: [Float]
+        var normKey, normQuery, normConv: [Float]
+        var conv: [Float]           // (residualWidth, K, 1) flattened
     }
 
     struct DeltaWeights {
@@ -101,16 +130,21 @@ public final class QwenCPUModel {
     }
 
     struct LayerWeights {
+        /// Empty for Qwen4, whose gated residuals normalize instead.
         var inputNorm, postAttnNorm: [Float]
         var attn: AttnWeights?
         var delta: DeltaWeights?
         var moe: MoEWeights
+        var attnMix, mlpMix: HyperMix?
+        var ple: PLEWeights?
     }
 
     public let config: QwenConfig
     let ckpt: Checkpoint
     var embed: [Float]
+    /// Empty for Qwen4: its final mixer normalizes the streams instead.
     var finalNorm: [Float]
+    var finalMixer: HyperMix?
     var lmHead: [Float]
     private var layerCache: (index: Int, weights: LayerWeights)?
     private var allLayers: [Int: LayerWeights] = [:]
@@ -122,14 +156,37 @@ public final class QwenCPUModel {
         config = try QwenConfig(url: modelDir.appendingPathComponent("config.json"))
         ckpt = try Checkpoint(dir: modelDir)
         embed = try ckpt.moduleWeight("model.embed_tokens")
-        finalNorm = try ckpt.tensor("model.norm.weight")
+        if config.isQwen4 {
+            finalNorm = []
+            finalMixer = try Self.hyperMix(ckpt, "model.hyper_connection_mixer.", config: config)
+        } else {
+            finalNorm = try ckpt.tensor("model.norm.weight")
+        }
         lmHead = config.tieWordEmbeddings ? embed : try ckpt.moduleWeight("lm_head")
+    }
+
+    static func hyperMix(_ ckpt: Checkpoint, _ p: String, config: QwenConfig) throws -> HyperMix {
+        let down = try ckpt.moduleWeight(p + "input_mix_weight_down")
+        let mix = HyperMix(
+            norm: try ckpt.tensor(p + "hc_norm.weight"),
+            down: down,
+            downRows: down.count / config.residualWidth,
+            up: try ckpt.moduleWeight(p + "input_mix_weight_up")
+        )
+        // mlx-lm folds the block inject into the down projection: hcLowRank
+        // rows, then one per stream (the final mixer has none).
+        guard mix.norm.count == config.residualWidth,
+              mix.downRows == config.hcLowRank || mix.downRows == config.hcLowRank + config.hcCount,
+              mix.up.count == config.residualWidth * config.hcLowRank
+        else { throw Checkpoint.Error.badShape(p + "input_mix_weight_down") }
+        return mix
     }
 
     func layerWeights(_ i: Int) throws -> LayerWeights {
         if let retained = allLayers[i] { return retained }
         if let cached = layerCache, cached.index == i { return cached.weights }
         let p = "model.layers.\(i)."
+        let qwen4 = config.isQwen4
         let moe = MoEWeights(
             gate: try ckpt.moduleWeight(p + "mlp.gate"),
             expertPrefix: p + "mlp.switch_mlp.",
@@ -139,8 +196,8 @@ public final class QwenCPUModel {
             sharedExpertGate: try ckpt.moduleWeight(p + "mlp.shared_expert_gate")
         )
         var layer = LayerWeights(
-            inputNorm: try ckpt.tensor(p + "input_layernorm.weight"),
-            postAttnNorm: try ckpt.tensor(p + "post_attention_layernorm.weight"),
+            inputNorm: try qwen4 ? [] : ckpt.tensor(p + "input_layernorm.weight"),
+            postAttnNorm: try qwen4 ? [] : ckpt.tensor(p + "post_attention_layernorm.weight"),
             moe: moe
         )
         if config.isLinearLayer(i) {
@@ -171,6 +228,29 @@ public final class QwenCPUModel {
                 qNorm: try ckpt.tensor(p + "self_attn.q_norm.weight"),
                 kNorm: try ckpt.tensor(p + "self_attn.k_norm.weight")
             )
+            if config.indexer != nil {
+                layer.attn?.indexer = IndexerWeights(
+                    qkProj: try ckpt.moduleWeight(p + "self_attn.indexer.index_qk_proj"),
+                    qNorm: try ckpt.tensor(p + "self_attn.indexer.q_layernorm.weight"),
+                    kNorm: try ckpt.tensor(p + "self_attn.indexer.k_layernorm.weight")
+                )
+            }
+        }
+        if qwen4 {
+            layer.attnMix = try Self.hyperMix(ckpt, p + "attn_hyper_connection.", config: config)
+            layer.mlpMix = try Self.hyperMix(ckpt, p + "mlp_hyper_connection.", config: config)
+            if let n = config.ngram, let pleIndex = n.layers.firstIndex(of: i) {
+                layer.ple = PLEWeights(
+                    hash: NGramHash(config: n, vocabSize: config.vocabSize, pleIndex: pleIndex),
+                    tablePrefix: p + "ple.ple_embedding.ngram_embedding.",
+                    keyProj: try ckpt.moduleWeight(p + "ple.key_proj"),
+                    valueProj: try ckpt.moduleWeight(p + "ple.value_proj"),
+                    normKey: try ckpt.tensor(p + "ple.norm_key.weight"),
+                    normQuery: try ckpt.tensor(p + "ple.norm_query.weight"),
+                    normConv: try ckpt.tensor(p + "ple.norm_conv.weight"),
+                    conv: try ckpt.tensor(p + "ple.conv1d.weight")
+                )
+            }
         }
         if retainAllLayers { allLayers[i] = layer } else { layerCache = (i, layer) }
         return layer
@@ -189,6 +269,15 @@ public final class QwenCPUModel {
         var convTail: [Int: [Float]] = [:]
         /// layerIndex -> delta recurrence state, [vHead][vDim][kDim].
         var deltaState: [Int: [Float]] = [:]
+        /// Qwen4 indexer, per attention layer: its raw key per position
+        /// [pos][indexerHeadDim], and each complete block's pooled, normed,
+        /// rotated key [block][indexerHeadDim].
+        var indexerKeys: [Int: [Float]] = [:]
+        var indexerBlockKeys: [Int: [Float]] = [:]
+        /// Qwen4 PLE, per PLE layer: the tokens before the next one, oldest
+        /// first, and the last conv rows [row][residualWidth].
+        var ngramPrevious: [Int: [Int]] = [:]
+        var pleConvTail: [Int: [Float]] = [:]
         public init() {}
     }
 
@@ -202,6 +291,29 @@ public final class QwenCPUModel {
         public var greedy: [Int] = []
     }
 
+    /// Embedding rows, one per residual stream (Qwen4 starts every stream
+    /// from the same embedding).
+    func embedRows(_ tokens: [Int]) -> [Float] {
+        let D = config.hiddenSize, W = config.residualWidth
+        var h = [Float](repeating: 0, count: tokens.count * W)
+        for (s, t) in tokens.enumerated() {
+            for k in 0..<config.hcCount {
+                for i in 0..<D { h[s * W + k * D + i] = embed[t * D + i] }
+            }
+        }
+        return h
+    }
+
+    /// The final norm, or for Qwen4 the final mixer that merges the streams.
+    func finalHidden(_ h: [Float], rows S: Int) -> [Float] {
+        if let mixer = finalMixer {
+            return hyperMixForward(h, S: S, w: mixer).mixed
+        }
+        var x = h
+        Self.rmsNorm(&x, rows: S, dim: config.hiddenSize, weight: finalNorm, eps: Float(config.rmsNormEps))
+        return x
+    }
+
     public func forward(tokens: [Int], captureLayers: Bool = true) throws -> Captures {
         let cfg = config
         let S = tokens.count
@@ -209,20 +321,17 @@ public final class QwenCPUModel {
         var caps = Captures()
         let state = DecodeState()
 
-        var h = [Float](repeating: 0, count: S * D)
-        for (s, t) in tokens.enumerated() {
-            for i in 0..<D { h[s * D + i] = embed[t * D + i] }
-        }
+        var h = embedRows(tokens)
         caps.embed = h
 
         for li in 0..<cfg.numHiddenLayers {
-            h = try layerForward(h, S: S, layerIndex: li, state: state)
+            h = try layerForward(h, S: S, layerIndex: li, state: state, tokens: tokens)
             if captureLayers { caps.layerOutputs.append(h) }
         }
 
-        Self.rmsNorm(&h, rows: S, dim: D, weight: finalNorm, eps: Float(cfg.rmsNormEps))
-        caps.finalNorm = h
-        let logits = Self.linear(h, rows: S, inDim: D, weight: lmHead, outDim: cfg.vocabSize)
+        let x = finalHidden(h, rows: S)
+        caps.finalNorm = x
+        let logits = Self.linear(x, rows: S, inDim: D, weight: lmHead, outDim: cfg.vocabSize)
         caps.logits = logits
         for s in 0..<S {
             var best = 0
@@ -251,24 +360,20 @@ public final class QwenCPUModel {
         try checkGenerationCancellation(shouldCancel)
         let cfg = config
         let S = tokens.count
-        let D = cfg.hiddenSize
+        let D = cfg.hiddenSize, W = cfg.residualWidth
         try ContextWindow(maximumTokens: cfg.maxPositionEmbeddings).validateStep(
             processedTokens: state.position, incomingTokens: S
         )
 
-        var h = [Float](repeating: 0, count: S * D)
-        for (s, t) in tokens.enumerated() {
-            for i in 0..<D { h[s * D + i] = embed[t * D + i] }
-        }
+        var h = embedRows(tokens)
         for li in 0..<cfg.numHiddenLayers {
             try checkGenerationCancellation(shouldCancel)
-            h = try layerForward(h, S: S, layerIndex: li, state: state)
+            h = try layerForward(h, S: S, layerIndex: li, state: state, tokens: tokens)
         }
         try checkGenerationCancellation(shouldCancel)
         state.position += S
 
-        var last = Array(h[(S - 1) * D..<S * D])
-        Self.rmsNorm(&last, rows: 1, dim: D, weight: finalNorm, eps: Float(cfg.rmsNormEps))
+        let last = finalHidden(Array(h[(S - 1) * W..<S * W]), rows: 1)
         try checkGenerationCancellation(shouldCancel)
         let logits = Self.linear(last, rows: 1, inDim: D, weight: lmHead, outDim: cfg.vocabSize)
         try checkGenerationCancellation(shouldCancel)
@@ -276,12 +381,20 @@ public final class QwenCPUModel {
     }
 
     /// One decoder layer: norm -> (DeltaNet | gated GQA) -> residual -> norm -> MoE -> residual.
+    /// Qwen4 instead mixes its streams before each sublayer and adds the
+    /// output back to each stream by a learned weight, with the PLE block
+    /// first on its layer (which needs `tokens`).
     /// Passing a fresh `DecodeState` reproduces the stateless whole-sequence pass.
-    public func layerForward(_ h: [Float], S: Int, layerIndex: Int, state: DecodeState? = nil) throws -> [Float] {
+    public func layerForward(
+        _ h: [Float], S: Int, layerIndex: Int, state: DecodeState? = nil, tokens: [Int]? = nil
+    ) throws -> [Float] {
         let cfg = config
         let D = cfg.hiddenSize
         let layer = try layerWeights(layerIndex)
         let state = state ?? DecodeState()
+        if cfg.isQwen4 {
+            return try qwen4LayerForward(h, S: S, layer: layer, layerIndex: layerIndex, state: state, tokens: tokens)
+        }
         var h = h
 
         var x = h
@@ -299,6 +412,167 @@ public final class QwenCPUModel {
         let m = try moeForward(x2, S: S, w: layer.moe)
         for i in 0..<h.count { h[i] += m[i] }
         return h
+    }
+
+    // MARK: - Qwen4 residual streams and n-gram embedding
+
+    func qwen4LayerForward(
+        _ h: [Float], S: Int, layer: LayerWeights, layerIndex: Int, state: DecodeState, tokens: [Int]?
+    ) throws -> [Float] {
+        var h = h
+        if let ple = layer.ple {
+            guard let tokens, tokens.count == S else {
+                throw Checkpoint.Error.badShape("layer \(layerIndex) n-gram embedding needs the token ids")
+            }
+            let add = try pleForward(h, S: S, tokens: tokens, w: ple, layerIndex: layerIndex, state: state)
+            for i in 0..<h.count { h[i] += add[i] }
+        }
+
+        let (x, inject) = hyperMixForward(h, S: S, w: layer.attnMix!)
+        let r: [Float]
+        if let delta = layer.delta {
+            r = deltaNetForward(x, S: S, w: delta, layerIndex: layerIndex, state: state)
+        } else {
+            r = attentionForward(x, S: S, w: layer.attn!, layerIndex: layerIndex, state: state)
+        }
+        injectStreams(&h, r, inject, S: S)
+
+        let (x2, inject2) = hyperMixForward(h, S: S, w: layer.mlpMix!)
+        let m = try moeForward(x2, S: S, w: layer.moe)
+        injectStreams(&h, m, inject2, S: S)
+        return h
+    }
+
+    /// RMSNorm of each stream on its own (no weight), then the
+    /// residualWidth-long `weight`.
+    func streamNorm(_ x: inout [Float], rows S: Int, weight: [Float]) {
+        let D = config.hiddenSize, W = config.residualWidth
+        Self.rmsNorm(&x, rows: S * config.hcCount, dim: D, weight: nil, eps: Float(config.rmsNormEps))
+        for s in 0..<S {
+            for i in 0..<W { x[s * W + i] *= weight[i] }
+        }
+    }
+
+    /// Qwen4 gated residual (reference `GatedResidual`): the normed streams
+    /// are gated per element by sigmoid(up(silu(down(normed) / hc))) and
+    /// averaged into one sublayer input. When `down` also carries the block
+    /// inject rows, `inject` holds 2 * sigmoid(row / hc) per stream, else is empty.
+    func hyperMixForward(_ h: [Float], S: Int, w: HyperMix) -> (mixed: [Float], inject: [Float]) {
+        let D = config.hiddenSize, W = config.residualWidth
+        let hc = config.hcCount, R = config.hcLowRank
+        var normed = h
+        streamNorm(&normed, rows: S, weight: w.norm)
+        let down = Self.linear(normed, rows: S, inDim: W, weight: w.down, outDim: w.downRows)
+        var gate = [Float](repeating: 0, count: S * R)
+        for s in 0..<S {
+            for r in 0..<R { gate[s * R + r] = Self.silu(down[s * w.downRows + r] / Float(hc)) }
+        }
+        let up = Self.linear(gate, rows: S, inDim: R, weight: w.up, outDim: W)
+        var mixed = [Float](repeating: 0, count: S * D)
+        for s in 0..<S {
+            for k in 0..<hc {
+                let base = s * W + k * D
+                for i in 0..<D { mixed[s * D + i] += Self.sigmoid(up[base + i]) * normed[base + i] }
+            }
+            for i in 0..<D { mixed[s * D + i] /= Float(hc) }
+        }
+        var inject: [Float] = []
+        if w.downRows > R {
+            inject = [Float](repeating: 0, count: S * hc)
+            for s in 0..<S {
+                for k in 0..<hc { inject[s * hc + k] = 2 * Self.sigmoid(down[s * w.downRows + R + k] / Float(hc)) }
+            }
+        }
+        return (mixed, inject)
+    }
+
+    /// Adds the sublayer output `x` [S][D] to every stream of `h`, weighted per stream.
+    func injectStreams(_ h: inout [Float], _ x: [Float], _ inject: [Float], S: Int) {
+        let D = config.hiddenSize, W = config.residualWidth, hc = config.hcCount
+        for s in 0..<S {
+            for k in 0..<hc {
+                let wk = inject[s * hc + k]
+                for i in 0..<D { h[s * W + k * D + i] += wk * x[s * D + i] }
+            }
+        }
+    }
+
+    /// One token's concatenated n-gram rows [embedDim], advancing the history.
+    /// Read from the checkpoint like an embedding row; the Metal path shares it.
+    static func ngramRows(
+        _ ckpt: Checkpoint, hash: NGramHash, tablePrefix: String, token: Int, previous: inout [Int]
+    ) throws -> [Float] {
+        let rows = hash.rows(previous: previous, token: token)
+        previous = hash.advance(previous: previous, with: [token])
+        var out: [Float] = []
+        for (head, row) in rows.enumerated() {
+            out += try ckpt.moduleWeightSlice(tablePrefix + "\(head)", rowRange: row..<row + 1)
+        }
+        return out
+    }
+
+    func ngramRows(_ token: Int, previous: inout [Int], w: PLEWeights) throws -> [Float] {
+        try Self.ngramRows(ckpt, hash: w.hash, tablePrefix: w.tablePrefix, token: token, previous: &previous)
+    }
+
+    /// Qwen4 PLE block (reference `PLELayer`): the n-gram rows give one key
+    /// per stream and a shared value; each stream's normed state scores its
+    /// key, the sign-preserving square root of that score gates the value
+    /// into the stream, and a dilated causal conv over the normed result adds
+    /// local context. Returns what to add to `h`.
+    func pleForward(
+        _ h: [Float], S: Int, tokens: [Int], w: PLEWeights, layerIndex: Int, state: DecodeState
+    ) throws -> [Float] {
+        let cfg = config
+        let n = cfg.ngram!
+        let D = cfg.hiddenSize, W = cfg.residualWidth, hc = cfg.hcCount
+        let E = n.embedDim
+
+        var previous = state.ngramPrevious[layerIndex]
+            ?? [Int](repeating: n.eosTokenId, count: n.ngramSize - 1)
+        var emb = [Float](repeating: 0, count: S * E)
+        for s in 0..<S {
+            let rows = try ngramRows(tokens[s], previous: &previous, w: w)
+            for i in 0..<E { emb[s * E + i] = rows[i] }
+        }
+        state.ngramPrevious[layerIndex] = previous
+
+        var key = Self.linear(emb, rows: S, inDim: E, weight: w.keyProj, outDim: W)
+        streamNorm(&key, rows: S, weight: w.normKey)
+        let value = Self.linear(emb, rows: S, inDim: E, weight: w.valueProj, outDim: D)
+        var query = h
+        streamNorm(&query, rows: S, weight: w.normQuery)
+
+        var gated = [Float](repeating: 0, count: S * W)
+        for s in 0..<S {
+            for k in 0..<hc {
+                let base = s * W + k * D
+                var score: Float = 0
+                for i in 0..<D { score += key[base + i] * query[base + i] }
+                score /= Float(D).squareRoot()
+                let sign: Float = score > 0 ? 1 : (score < 0 ? -1 : 0)
+                let g = Self.sigmoid(max(abs(score), 1e-6).squareRoot() * sign)
+                for i in 0..<D { gated[base + i] = g * value[s * D + i] }
+            }
+        }
+
+        var normed = gated
+        streamNorm(&normed, rows: S, weight: w.normConv)
+        // Depthwise conv, kernel K, dilation ngramSize, continuing from the
+        // session's tail. mlx Conv1d weight is (C, K, 1): w.conv[c * K + j].
+        let K = n.convKernelSize, dil = n.convDilation, tailRows = n.convStateRows
+        var padded = state.pleConvTail[layerIndex] ?? [Float](repeating: 0, count: tailRows * W)
+        padded.append(contentsOf: normed)
+        var out = gated
+        for s in 0..<S {
+            for c in 0..<W {
+                var acc: Float = 0
+                for j in 0..<K { acc += w.conv[c * K + j] * padded[(s + j * dil) * W + c] }
+                out[s * W + c] += Self.silu(acc)
+            }
+        }
+        state.pleConvTail[layerIndex] = Array(padded.suffix(tailRows * W))
+        return out
     }
 
     // MARK: - Gated full attention (GQA layers)
@@ -338,6 +612,12 @@ public final class QwenCPUModel {
         state.kv[layerIndex] = cache
         let kAll = cache.k, vAll = cache.v
 
+        // Qwen4: past the indexer's budget a query reads only the key
+        // positions the indexer picks for it (nil: all of its past).
+        let picks = w.indexer.flatMap {
+            indexerSelect(x, S: S, w: $0, layerIndex: layerIndex, past: past, state: state)
+        }
+
         // Causal softmax attention per head over past + new; GQA maps head -> kv head.
         let scale = 1 / Float(hd).squareRoot()
         var attnOut = [Float](repeating: 0, count: S * H * hd)
@@ -346,17 +626,19 @@ public final class QwenCPUModel {
         for head in 0..<H {
             let kvHead = head / group
             for si in 0..<S {
-                let kvLen = past + si + 1
-                for sj in 0..<kvLen {
+                let picked = picks?[si] ?? nil
+                let count = picked?.count ?? past + si + 1
+                for idx in 0..<count {
+                    let sj = picked?[idx] ?? idx
                     var dot: Float = 0
                     for i in 0..<hd { dot += q[(si * H + head) * hd + i] * kAll[(sj * KVH + kvHead) * hd + i] }
-                    scores[sj] = dot * scale
+                    scores[idx] = dot * scale
                 }
-                Self.softmaxRow(&scores, base: 0, count: kvLen)
+                Self.softmaxRow(&scores, base: 0, count: count)
                 let dst = (si * H + head) * hd
-                for sj in 0..<kvLen {
-                    let p = scores[sj]
-                    let vBase = (sj * KVH + kvHead) * hd
+                for idx in 0..<count {
+                    let p = scores[idx]
+                    let vBase = ((picked?[idx] ?? idx) * KVH + kvHead) * hd
                     for i in 0..<hd { attnOut[dst + i] += p * vAll[vBase + i] }
                 }
             }
@@ -366,9 +648,104 @@ public final class QwenCPUModel {
         return Self.linear(attnOut, rows: S, inDim: H * hd, weight: w.oProj, outDim: cfg.hiddenSize)
     }
 
-    /// Partial NeoX-style RoPE over the first `rotaryDims` of each head.
-    func applyRope(_ x: inout [Float], S: Int, heads: Int, offset: Int) {
-        let hd = config.headDim
+    /// Qwen4 QSA indexer (reference `QSAIndexer`). Adds this step's keys to
+    /// the layer's indexer state, then, once the layer holds more than
+    /// `budget` keys, picks for each query the key positions it attends to.
+    /// Returns nil within the budget (plain causal).
+    func indexerSelect(
+        _ x: [Float], S: Int, w: IndexerWeights, layerIndex: Int, past: Int, state: DecodeState
+    ) -> [[Int]?]? {
+        let ix = config.indexer!
+        let qk = Self.linear(x, rows: S, inDim: config.hiddenSize, weight: w.qkProj, outDim: (ix.heads + 1) * ix.headDim)
+        Self.indexerAppend(
+            qk: qk, S: S, past: past, config: config, kNorm: w.kNorm,
+            keys: &state.indexerKeys[layerIndex, default: []],
+            blocks: &state.indexerBlockKeys[layerIndex, default: []])
+        guard past + S > ix.budget else { return nil }
+        return Self.indexerPicks(
+            qk: qk, S: S, past: past, config: config, qNorm: w.qNorm,
+            blocks: state.indexerBlockKeys[layerIndex] ?? [])
+    }
+
+    /// Appends S tokens' indexer keys (the last head of each `qk` row, laid
+    /// out [S][heads + 1][headDim]) to `keys`. A block of `compressRatio`
+    /// keys, once complete, is pooled by mean, normed, and rotated at its
+    /// first position into `blocks`.
+    static func indexerAppend(
+        qk: [Float], S: Int, past: Int, config cfg: QwenConfig, kNorm: [Float],
+        keys: inout [Float], blocks: inout [Float]
+    ) {
+        let ix = cfg.indexer!
+        let nh = ix.heads, hd = ix.headDim, r = ix.compressRatio
+        for s in 0..<S {
+            let row = s * (nh + 1) * hd
+            keys.append(contentsOf: qk[row + nh * hd..<row + (nh + 1) * hd])
+            let p = past + s
+            if (p + 1) % r == 0 {
+                let first = p + 1 - r
+                var pooled = [Float](repeating: 0, count: hd)
+                for t in first...p {
+                    for i in 0..<hd { pooled[i] += keys[t * hd + i] }
+                }
+                for i in 0..<hd { pooled[i] /= Float(r) }
+                rmsNorm(&pooled, rows: 1, dim: hd, weight: kNorm, eps: Float(cfg.rmsNormEps))
+                rope(&pooled, S: 1, heads: 1, offset: first, headDim: hd, config: cfg)
+                blocks.append(contentsOf: pooled)
+            }
+        }
+    }
+
+    /// For each query in `qk`, the `blockTopK` complete blocks scoring
+    /// highest (the sum over indexer heads of relu(q . k), scaled) plus the
+    /// query's own unfinished block, as sorted key positions; nil for a
+    /// query whose complete blocks all fit.
+    static func indexerPicks(
+        qk: [Float], S: Int, past: Int, config cfg: QwenConfig, qNorm: [Float], blocks: [Float]
+    ) -> [[Int]?] {
+        let ix = cfg.indexer!
+        let nh = ix.heads, hd = ix.headDim, r = ix.compressRatio
+        var q = [Float](repeating: 0, count: S * nh * hd)
+        for s in 0..<S {
+            for i in 0..<nh * hd { q[s * nh * hd + i] = qk[s * (nh + 1) * hd + i] }
+        }
+        rmsNorm(&q, rows: S * nh, dim: hd, weight: qNorm, eps: Float(cfg.rmsNormEps))
+        rope(&q, S: S, heads: nh, offset: past, headDim: hd, config: cfg)
+        let scale = 1 / Float(hd).squareRoot()
+        var picks: [[Int]?] = []
+        for s in 0..<S {
+            let p = past + s
+            let complete = (p + 1) / r
+            guard complete > ix.blockTopK else {
+                picks.append(nil)
+                continue
+            }
+            var scored: [(block: Int, score: Float)] = []
+            scored.reserveCapacity(complete)
+            for b in 0..<complete {
+                var score: Float = 0
+                for head in 0..<nh {
+                    var dot: Float = 0
+                    for i in 0..<hd { dot += q[(s * nh + head) * hd + i] * blocks[b * hd + i] }
+                    score += max(dot, 0)
+                }
+                scored.append((b, score * scale))
+            }
+            scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.block < $1.block }
+            var positions: [Int] = []
+            for pick in scored.prefix(ix.blockTopK) { positions += pick.block * r..<(pick.block + 1) * r }
+            positions += complete * r..<p + 1
+            picks.append(positions.sorted())
+        }
+        return picks
+    }
+
+    /// Partial NeoX-style RoPE over the first `rotaryDims` of each head
+    /// (`headDim` wide; the attention heads' by default).
+    func applyRope(_ x: inout [Float], S: Int, heads: Int, offset: Int, headDim: Int? = nil) {
+        Self.rope(&x, S: S, heads: heads, offset: offset, headDim: headDim ?? config.headDim, config: config)
+    }
+
+    static func rope(_ x: inout [Float], S: Int, heads: Int, offset: Int, headDim hd: Int, config: QwenConfig) {
         let rot = config.rotaryDims
         let half = rot / 2
         for s in 0..<S {
@@ -459,7 +836,7 @@ public final class QwenCPUModel {
         }
         state.convTail[layerIndex] = Array(padded.suffix(tailRows * convDim))
 
-        // Split conv output and normalize q, k per head (no weight, eps 1e-6),
+        // Split conv output and normalize q, k per head (no weight, deltaQKNormEps),
         // with q scaled by 1/dk and k by 1/sqrt(dk) (mlx: inv_scale^2, inv_scale).
         var qh = [Float](repeating: 0, count: S * keyDim)
         var kh = [Float](repeating: 0, count: S * keyDim)
@@ -471,8 +848,8 @@ public final class QwenCPUModel {
             }
             for i in 0..<valueDim { vh[s * valueDim + i] = convOut[s * convDim + 2 * keyDim + i] }
         }
-        Self.rmsNorm(&qh, rows: S * nk, dim: dk, weight: nil, eps: 1e-6)
-        Self.rmsNorm(&kh, rows: S * nk, dim: dk, weight: nil, eps: 1e-6)
+        Self.rmsNorm(&qh, rows: S * nk, dim: dk, weight: nil, eps: cfg.deltaQKNormEps)
+        Self.rmsNorm(&kh, rows: S * nk, dim: dk, weight: nil, eps: cfg.deltaQKNormEps)
         let invScale = 1 / Float(dk).squareRoot()
         for i in 0..<qh.count { qh[i] *= invScale * invScale }
         for i in 0..<kh.count { kh[i] *= invScale }
@@ -508,10 +885,14 @@ public final class QwenCPUModel {
         }
         state.deltaState[layerIndex] = delta0
 
-        // Gated RMSNorm: silu(z) * (rmsnorm(out) * weight), per v-head.
+        // Gated RMSNorm: act(z) * (rmsnorm(out) * weight), per v-head; act is
+        // silu, or sigmoid for Qwen4 (output_gate_type).
         var normed = out
         Self.rmsNorm(&normed, rows: S * nv, dim: dv, weight: w.norm, eps: Float(cfg.rmsNormEps))
-        for i in 0..<normed.count { normed[i] *= Self.silu(z[i]) }
+        switch cfg.deltaGateActivation {
+        case .silu: for i in 0..<normed.count { normed[i] *= Self.silu(z[i]) }
+        case .sigmoid: for i in 0..<normed.count { normed[i] *= Self.sigmoid(z[i]) }
+        }
 
         return Self.linear(normed, rows: S, inDim: valueDim, weight: w.outProj, outDim: cfg.hiddenSize)
     }

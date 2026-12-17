@@ -1149,6 +1149,7 @@ kernel void delta_pre(
 }
 
 // Gated RMSNorm per v-head then * silu(z): out = rmsnorm(y)*w * silu(z).
+// Qwen4 gates with sigmoid(z) instead (sigmoidGate = 1).
 struct GatedNormParams {
     uint nv;
     uint dv;
@@ -1156,6 +1157,7 @@ struct GatedNormParams {
     uint yOff;
     uint zOff;
     uint outOff;
+    uint sigmoidGate;
 };
 
 kernel void gated_norm_mul(
@@ -1176,7 +1178,8 @@ kernel void gated_norm_mul(
     float inv = metal::rsqrt(ss / float(p.dv) + p.eps);
     for (uint i = lane; i < p.dv; i += 32) {
         float zv = zr[i];
-        outr[i] = yr[i] * inv * wgt[i] * (zv / (1.0f + metal::exp(-zv)));
+        float act = p.sigmoidGate ? 1.0f / (1.0f + metal::exp(-zv)) : zv / (1.0f + metal::exp(-zv));
+        outr[i] = yr[i] * inv * wgt[i] * act;
     }
 }
 
@@ -1528,6 +1531,7 @@ struct GatedNormBatchParams {
     uint yStride;
     uint zStride;
     uint outStride;
+    uint sigmoidGate;
 };
 
 kernel void gated_norm_mul_batch(
@@ -1549,7 +1553,8 @@ kernel void gated_norm_mul_batch(
     float inv = metal::rsqrt(ss / float(p.dv) + p.eps);
     for (uint i = lane; i < p.dv; i += 32) {
         float zv = zr[i];
-        outr[i] = yr[i] * inv * wgt[i] * (zv / (1.0f + metal::exp(-zv)));
+        float act = p.sigmoidGate ? 1.0f / (1.0f + metal::exp(-zv)) : zv / (1.0f + metal::exp(-zv));
+        outr[i] = yr[i] * inv * wgt[i] * act;
     }
 }
 
@@ -1677,5 +1682,256 @@ kernel void deinterleave_qkvz_batch(
         const uint baSrc = p.baOff + b + hk * 2 * p.rep;
         data[p.bOff + b + hk * p.rep + ri] = data[baSrc + ri];
         data[p.aOff + b + hk * p.rep + ri] = data[baSrc + p.rep + ri];
+    }
+}
+
+// ===== Qwen4: residual streams and the n-gram embedding. =====
+// The hidden row holds `streams` residual streams of D floats each. Every
+// kernel here takes a token grid dimension so the chunked prefill and decode
+// (one token) share it: token t's scratch rows sit t*stride floats after
+// token 0's, and its hidden row t*hStride floats after.
+
+// Each stream RMS-normed on its own, then times the streams*D weight:
+// dst[dstOff + t*dstStride + k*D + i] = rmsnorm(src row t, stream k)[i] * w[k*D + i].
+// One simdgroup per (token, stream) row; src may be dst (each lane rewrites
+// what it read).
+struct StreamNormParams {
+    uint streams;
+    uint dim;
+    float eps;
+    uint dstOff;
+    uint dstStride;
+    uint srcStride;
+};
+
+kernel void stream_norm(
+    device const float *src [[buffer(0)]],
+    device float       *dst [[buffer(1)]],
+    device const float *wgt [[buffer(2)]],
+    constant StreamNormParams &p [[buffer(3)]],
+    uint2 tpg [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint k = tpg.y % p.streams;
+    const uint t = tpg.y / p.streams;
+    device const float *r = src + t * p.srcStride + k * p.dim;
+    device float *o = dst + p.dstOff + t * p.dstStride + k * p.dim;
+    device const float *w = wgt + k * p.dim;
+    float ss = 0;
+    for (uint i = lane; i < p.dim; i += 32) ss += r[i] * r[i];
+    ss = simd_sum(ss);
+    float inv = metal::rsqrt(ss / float(p.dim) + p.eps);
+    for (uint i = lane; i < p.dim; i += 32) o[i] = r[i] * inv * w[i];
+}
+
+// Gated residual low-rank gate: g[r] = silu(down[r] / streams).
+struct HCGateParams {
+    uint R;
+    uint streams;
+    uint downOff;
+    uint dstOff;
+    uint stride;
+};
+
+kernel void hc_gate(
+    device float *data [[buffer(0)]],
+    constant HCGateParams &p [[buffer(1)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint r = tpg.x;
+    if (r >= p.R) return;
+    const uint b = tpg.y * p.stride;
+    float v = data[p.downOff + b + r] / float(p.streams);
+    data[p.dstOff + b + r] = v / (1.0f + metal::exp(-v));
+}
+
+// The sublayer input: the mean over streams of sigmoid(up) * normed.
+struct HCCombineParams {
+    uint D;
+    uint streams;
+    uint upOff;
+    uint normedOff;
+    uint dstOff;
+    uint stride;
+};
+
+kernel void hc_combine(
+    device float *data [[buffer(0)]],
+    constant HCCombineParams &p [[buffer(1)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint i = tpg.x;
+    if (i >= p.D) return;
+    const uint b = tpg.y * p.stride;
+    float acc = 0;
+    for (uint k = 0; k < p.streams; ++k) {
+        float u = data[p.upOff + b + k * p.D + i];
+        acc += (1.0f / (1.0f + metal::exp(-u))) * data[p.normedOff + b + k * p.D + i];
+    }
+    data[p.dstOff + b + i] = acc / float(p.streams);
+}
+
+// h[k*D + i] += 2 * sigmoid(data[injOff + k] / streams) * data[xOff + i]:
+// a sublayer's output added to every stream by its inject weight.
+struct HCInjectParams {
+    uint D;
+    uint streams;
+    uint injOff;
+    uint xOff;
+    uint stride;
+    uint hStride;
+};
+
+kernel void hc_inject(
+    device float       *h    [[buffer(0)]],
+    device const float *data [[buffer(1)]],
+    constant HCInjectParams &p [[buffer(2)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint i = tpg.x;
+    if (i >= p.D) return;
+    const uint b = tpg.y * p.stride;
+    device float *hr = h + tpg.y * p.hStride;
+    float x = data[p.xOff + b + i];
+    for (uint k = 0; k < p.streams; ++k) {
+        float w = 2.0f / (1.0f + metal::exp(-data[p.injOff + b + k] / float(p.streams)));
+        hr[k * p.D + i] += w * x;
+    }
+}
+
+// weighted_accum's MoE combine, added to every stream by its inject weight;
+// token t's K weights at wk[t*K...].
+struct AccumHCParams {
+    uint D;
+    uint K;
+    uint dBase;
+    uint shOff;
+    uint gateOff;
+    uint streams;
+    uint injOff;
+    uint stride;
+    uint hStride;
+};
+
+kernel void weighted_accum_hc(
+    device float       *h    [[buffer(0)]],
+    device const float *data [[buffer(1)]],
+    constant AccumHCParams &p [[buffer(2)]],
+    constant float     *wk   [[buffer(3)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint i = tpg.x;
+    if (i >= p.D) return;
+    const uint t = tpg.y;
+    const uint b = t * p.stride;
+    float acc = 0;
+    for (uint k = 0; k < p.K; ++k) {
+        acc += wk[t * p.K + k] * data[p.dBase + b + k * p.D + i];
+    }
+    float gl = data[p.gateOff + b];
+    acc += (1.0f / (1.0f + metal::exp(-gl))) * data[p.shOff + b + i];
+    device float *hr = h + t * p.hStride;
+    for (uint k = 0; k < p.streams; ++k) {
+        float w = 2.0f / (1.0f + metal::exp(-data[p.injOff + b + k] / float(p.streams)));
+        hr[k * p.D + i] += w * acc;
+    }
+}
+
+// PLE gate, one simdgroup per (token, stream k): score = key_k . query_k /
+// sqrt(D), g = sigmoid(sign(score) * sqrt(max(|score|, 1e-6))), and the
+// stream's gated row is g * value.
+struct PLEGateParams {
+    uint D;
+    uint streams;
+    uint keyOff;
+    uint queryOff;
+    uint valueOff;
+    uint dstOff;
+    uint stride;
+};
+
+kernel void ple_gate(
+    device float *data [[buffer(0)]],
+    constant PLEGateParams &p [[buffer(1)]],
+    uint2 tpg [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint k = tpg.y % p.streams;
+    const uint b = (tpg.y / p.streams) * p.stride;
+    float dot = 0;
+    for (uint i = lane; i < p.D; i += 32) {
+        dot += data[p.keyOff + b + k * p.D + i] * data[p.queryOff + b + k * p.D + i];
+    }
+    dot = simd_sum(dot) / metal::sqrt(float(p.D));
+    float sgn = dot > 0 ? 1.0f : (dot < 0 ? -1.0f : 0.0f);
+    float g = 1.0f / (1.0f + metal::exp(-(metal::sqrt(metal::max(metal::abs(dot), 1e-6f)) * sgn)));
+    for (uint i = lane; i < p.D; i += 32) {
+        data[p.dstOff + b + k * p.D + i] = g * data[p.valueOff + b + i];
+    }
+}
+
+// PLE dilated depthwise conv over T tokens in order, then h += gated +
+// silu(conv) for each. hist holds the last (K-1)*dil normed rows [row][C]
+// (at most 16); the taps of a token are the rows dil apart ending at it.
+// One thread per channel, the history carried in registers across tokens.
+struct PLEConvParams {
+    uint C;
+    uint K;
+    uint dil;
+    uint normedOff;
+    uint gatedOff;
+    uint stride;
+    uint hStride;
+    uint T;
+};
+
+kernel void ple_conv_scan(
+    device float       *h    [[buffer(0)]],
+    device const float *data [[buffer(1)]],
+    device float       *hist [[buffer(2)]],
+    device const float *wgt  [[buffer(3)]],   // (C, K)
+    constant PLEConvParams &p [[buffer(4)]],
+    uint c [[thread_position_in_grid]])
+{
+    if (c >= p.C) return;
+    const uint rows = (p.K - 1) * p.dil;
+    float past[16];
+    for (uint r = 0; r < rows; ++r) past[r] = hist[r * p.C + c];
+    for (uint t = 0; t < p.T; ++t) {
+        const uint b = t * p.stride;
+        float xNew = data[p.normedOff + b + c];
+        float acc = 0;
+        for (uint j = 0; j + 1 < p.K; ++j) acc += wgt[c * p.K + j] * past[j * p.dil];
+        acc += wgt[c * p.K + p.K - 1] * xNew;
+        for (uint r = 0; r + 1 < rows; ++r) past[r] = past[r + 1];
+        past[rows - 1] = xNew;
+        h[t * p.hStride + c] += data[p.gatedOff + b + c] + acc / (1.0f + metal::exp(-acc));
+    }
+    for (uint r = 0; r < rows; ++r) hist[r * p.C + c] = past[r];
+}
+
+// Sparse attention gather: K/V cache rows idx[0..n) copied to the front of
+// kDst/vDst, so the dense decode kernel attends over just those rows.
+struct KVGatherParams {
+    uint n;
+    uint rowFloats;
+};
+
+kernel void kv_gather(
+    device const float *kSrc [[buffer(0)]],
+    device const float *vSrc [[buffer(1)]],
+    device float       *kDst [[buffer(2)]],
+    device float       *vDst [[buffer(3)]],
+    device const uint  *idx  [[buffer(4)]],
+    constant KVGatherParams &p [[buffer(5)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint row = tpg.y;
+    if (row >= p.n) return;
+    const ulong src = ulong(idx[row]) * p.rowFloats;
+    const ulong dst = ulong(row) * p.rowFloats;
+    for (uint i = tpg.x; i < p.rowFloats; i += 32) {
+        kDst[dst + i] = kSrc[src + i];
+        vDst[dst + i] = vSrc[src + i];
     }
 }

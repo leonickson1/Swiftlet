@@ -7,12 +7,61 @@ import Foundation
 ///  - qwen3_5_moe (Qwen3.5/3.6): multimodal checkpoint with text fields under
 ///    `text_config`, rope under `rope_parameters`, split DeltaNet projections,
 ///    weights prefixed `language_model.`.
+///  - qwen4_moe (Qwen4): the qwen3_5 layout plus hyper-connection residual
+///    streams, a hashed n-gram embedding (PLE) and indexed sparse attention.
 public struct QwenConfig: Sendable {
     public enum DeltaProjectionLayout: Sendable {
         /// qwen3_next: in_proj_qkvz (interleaved per k-head) + in_proj_ba.
         case fusedInterleaved
         /// qwen3_5: in_proj_qkv (flat [q|k|v]) + in_proj_z + in_proj_b + in_proj_a.
         case split
+    }
+
+    /// Activation on the DeltaNet output gate (`output_gate_type`): silu for
+    /// Qwen3-Next and Qwen3.5/3.6, sigmoid for Qwen4.
+    public enum GateActivation: String, Sendable {
+        case silu
+        case sigmoid
+    }
+
+    /// Qwen4's hashed n-gram embedding (PLE): at each layer in `layers`, the
+    /// token's bigram and trigram hashes index one table per head, and the
+    /// rows are gated into every residual stream. Mirrors the reference
+    /// `Qwen4MoeTextNGramEmbedding` / `Qwen4MoeTextPLELayer`.
+    public struct NGramConfig: Sendable, Equatable {
+        /// 0-based decoder layers carrying a PLE block (`ple_layer_ids` is 1-based).
+        public var layers: [Int]
+        /// 3: bigram and trigram heads.
+        public var ngramSize: Int
+        public var headsPerNgram: Int
+        /// Each head's table has the next prime after this many rows.
+        public var vocabSizeBase: Int
+        /// Width of one token's concatenated rows (all heads).
+        public var embedDim: Int
+        /// Depthwise causal conv over the gated rows; dilation is `ngramSize`.
+        public var convKernelSize: Int
+        /// Hash seed. config.json does not record it; the reference default is 1234.
+        public var seed: Int
+        /// Positions before a prompt, and history past an EOS, read as this token.
+        public var eosTokenId: Int
+
+        public var heads: Int { (ngramSize - 1) * headsPerNgram }
+        public var headDim: Int { embedDim / heads }
+        public var convDilation: Int { ngramSize }
+        /// Rows of conv history carried between steps.
+        public var convStateRows: Int { (convKernelSize - 1) * ngramSize }
+    }
+
+    /// Qwen4's sparse attention indexer: past `budget` visible tokens, each
+    /// query attends only to the `budget / compressRatio` key blocks the
+    /// indexer scores highest, plus its own unfinished block.
+    public struct IndexerConfig: Sendable, Equatable {
+        public var heads: Int
+        public var headDim: Int
+        public var budget: Int
+        public var compressRatio: Int
+
+        public var blockTopK: Int { budget / compressRatio }
     }
 
     public var modelType: String
@@ -42,8 +91,30 @@ public struct QwenConfig: Sendable {
     public var normTopkProb: Bool
 
     public var deltaLayout: DeltaProjectionLayout
+    public var deltaGateActivation: GateActivation
     /// Prepended to every weight name ("" or "language_model.").
     public var weightPrefix: String
+
+    /// Residual streams (`hc_count`). 1 is the plain residual of the older
+    /// families; Qwen4 keeps 4 copies of the hidden state, mixed by a
+    /// low-rank gate before each sublayer and merged by a final mixer that
+    /// stands in for the final norm.
+    public var hcCount: Int
+    /// Bottleneck rank of the stream-mixing gate (`hc_lowrank`); 0 without streams.
+    public var hcLowRank: Int
+    public var ngram: NGramConfig?
+    public var indexer: IndexerConfig?
+
+    /// Qwen4: streams, n-gram embedding and sparse attention.
+    public var isQwen4: Bool { hcCount > 1 }
+    /// The DeltaNet q/k norm's eps as an RMSNorm adds it to mean(x^2). The
+    /// reference l2norm adds 1e-6 to sum(x^2), so 1e-6 / dk here; Qwen4
+    /// follows it. The older families keep the flat 1e-6 of mlx-lm 0.31,
+    /// which their fixtures came from; the two differ only for near-zero
+    /// vectors.
+    public var deltaQKNormEps: Float { isQwen4 ? 1e-6 / Float(linearKeyHeadDim) : 1e-6 }
+    /// Floats in one token's residual: hiddenSize per stream.
+    public var residualWidth: Int { hcCount * hiddenSize }
 
     public enum Error: Swift.Error, CustomStringConvertible {
         case missingField(String)
@@ -73,12 +144,14 @@ public struct QwenConfig: Sendable {
 
     /// The `model_type` values this engine implements: the Qwen3.5/3.6 MoE
     /// spellings (`qwen3_5_moe`, `qwen3_6_moe`, their nested `text_config`
-    /// and `*_text` variants) and Qwen3-Next (`qwen3_next`). Matched by
-    /// prefix so a `_text` suffix or a point release still lands in its
-    /// family; anything else is refused by name.
-    public static let supportedModelTypePrefixes = ["qwen3_5", "qwen3_6", "qwen3_next"]
+    /// and `*_text` variants), Qwen4 MoE (`qwen4_moe`, `qwen4_moe_text`)
+    /// and Qwen3-Next (`qwen3_next`). Matched by prefix so a `_text` suffix
+    /// or a point release still lands in its family; anything else is
+    /// refused by name.
+    public static let supportedModelTypePrefixes = ["qwen3_5", "qwen3_6", "qwen3_next", "qwen4_moe"]
     static let supportedFamilies =
-        "Swiftlet implements Qwen3.5/3.6 MoE (qwen3_5_moe, qwen3_6_moe and their *_text variants) and Qwen3-Next (qwen3_next) only"
+        "Swiftlet implements Qwen3.5/3.6 MoE (qwen3_5_moe, qwen3_6_moe and their *_text variants), "
+        + "Qwen4 MoE (qwen4_moe) and Qwen3-Next (qwen3_next) only"
 
     /// The single deciding function for the family. Checkpoint open, the
     /// repacker and the streaming installer (before its shard plan, so a
@@ -193,6 +266,83 @@ public struct QwenConfig: Sendable {
 
         deltaLayout = isQwen35Family ? .split : .fusedInterleaved
         weightPrefix = isNested ? "language_model." : ""
+
+        let gateType = (text["output_gate_type"] as? String) ?? (text["hidden_act"] as? String) ?? "silu"
+        guard let gateActivation = GateActivation(rawValue: gateType) else {
+            throw Error.invalidField("output_gate_type \"\(gateType)\" is not silu or sigmoid")
+        }
+        deltaGateActivation = gateActivation
+
+        hcCount = (text["hc_count"] as? Int) ?? 1
+        guard hcCount > 0 else { throw Error.invalidField("hc_count must be positive") }
+        if modelType.hasPrefix("qwen4"), hcCount < 2 {
+            throw Error.invalidField("qwen4 checkpoints carry hc_count >= 2 residual streams")
+        }
+        hcLowRank = hcCount > 1 ? try positiveInt("hc_lowrank") : 0
+
+        if let ids = text["ple_layer_ids"] as? [Int], !ids.isEmpty {
+            guard ids.allSatisfy({ (1...numHiddenLayers).contains($0) }) else {
+                throw Error.invalidField("ple_layer_ids must name layers 1...\(numHiddenLayers)")
+            }
+            let eos: Int
+            if let e = text["eos_token_id"] as? Int {
+                eos = e
+            } else if let list = text["eos_token_id"] as? [Int], let e = list.first {
+                eos = e
+            } else if let e = top["eos_token_id"] as? Int {
+                eos = e
+            } else {
+                throw Error.missingField("eos_token_id")
+            }
+            let n = NGramConfig(
+                layers: ids.map { $0 - 1 },
+                ngramSize: try positiveInt("ngram_size"),
+                headsPerNgram: try positiveInt("heads_per_ngram"),
+                vocabSizeBase: try positiveInt("ngram_vocab_size_base"),
+                embedDim: try positiveInt("ple_embed_dim"),
+                convKernelSize: (text["ple_conv_kernel_size"] as? Int) ?? 4,
+                seed: (text["seed"] as? Int) ?? 1234,
+                eosTokenId: eos
+            )
+            guard n.ngramSize >= 2, n.convKernelSize > 0, n.embedDim % n.heads == 0 else {
+                throw Error.invalidField(
+                    "ngram_size (\(n.ngramSize)) must be at least 2 and ple_embed_dim (\(n.embedDim)) "
+                    + "a multiple of the \(n.heads) n-gram heads")
+            }
+            guard hcCount > 1 else {
+                throw Error.invalidField("ple_layer_ids needs hc_count >= 2 residual streams")
+            }
+            ngram = n
+        } else {
+            ngram = nil
+        }
+
+        if text["indexer_budget"] != nil {
+            let x = IndexerConfig(
+                heads: try positiveInt("indexer_n_heads"),
+                headDim: try positiveInt("indexer_head_dim"),
+                budget: try positiveInt("indexer_budget"),
+                compressRatio: try positiveInt("indexer_compress_ratio")
+            )
+            // The reference indexer has a single shared key head.
+            guard (text["indexer_kv_heads"] as? Int ?? 1) == 1 else {
+                throw Error.invalidField("indexer_kv_heads must be 1")
+            }
+            guard x.budget % x.compressRatio == 0, x.blockTopK > 0 else {
+                throw Error.invalidField(
+                    "indexer_budget (\(x.budget)) must be a positive multiple of indexer_compress_ratio (\(x.compressRatio))")
+            }
+            // The indexer rotates as many dims as the attention heads do.
+            guard Int(Double(headDim) * partialRotaryFactor) <= x.headDim else {
+                throw Error.invalidField("indexer_head_dim (\(x.headDim)) is narrower than the rotary dims")
+            }
+            indexer = x
+        } else {
+            indexer = nil
+        }
+        if modelType.hasPrefix("qwen4"), ngram == nil || indexer == nil {
+            throw Error.invalidField("qwen4 checkpoints carry ple_layer_ids and the indexer_* fields")
+        }
     }
 
     /// 0-based; matches mlx-lm: layer i is DeltaNet unless (i+1) % interval == 0.

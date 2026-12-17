@@ -81,6 +81,44 @@ import Testing
         #expect(caps.greedy == expectedGreedy, "q35 greedy tokens diverged")
     }
 
+    /// Qwen4 (scripts/gen_fixtures_qwen4.py, mlx-lm qwen4_exp): 4 residual
+    /// streams, the n-gram embedding block with an EOS inside the prompt, the
+    /// sigmoid DeltaNet gate, and an indexer budget far below the prompt, so
+    /// most queries attend to picked key blocks only.
+    @Test func tinyQwen4ModelMatchesMLX() throws {
+        let dir = Self.fixturesDir
+        let fixtures = try SafetensorsFile(url: dir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
+        let model = try QwenCPUModel(modelDir: dir.appendingPathComponent("tiny-model-qwen4"))
+        #expect(model.config.isQwen4)
+        #expect(model.config.deltaGateActivation == .sigmoid)
+
+        let tokens = try fixtures.ints("input_ids")
+        let caps = try model.forward(tokens: tokens)
+
+        let localTol: Float = 5e-4
+        #expect(Self.maxAbsDiff(caps.embed, try fixtures.floats("embed")) < 1e-6, "qwen4 embed mismatch")
+        for i in 0..<model.config.numHiddenLayers {
+            let refIn = i == 0
+                ? try fixtures.floats("embed")
+                : try fixtures.floats(String(format: "layer_%02d", i - 1))
+            let refOut = try fixtures.floats(String(format: "layer_%02d", i))
+            let localOut = try model.layerForward(refIn, S: tokens.count, layerIndex: i, tokens: tokens)
+            let diff = Self.maxAbsDiff(localOut, refOut)
+            #expect(diff < localTol, "qwen4 layer \(i) (\(model.config.isLinearLayer(i) ? "deltanet" : "attention")) local maxAbsDiff \(diff)")
+        }
+        let mixed = model.finalHidden(try fixtures.floats(String(format: "layer_%02d", model.config.numHiddenLayers - 1)),
+                                      rows: tokens.count)
+        #expect(Self.maxAbsDiff(mixed, try fixtures.floats("final_norm")) < localTol, "qwen4 final mixer mismatch")
+
+        let logitsDiff = Self.maxAbsDiff(caps.logits, try fixtures.floats("logits"))
+        #expect(logitsDiff < 0.05, "qwen4 logits maxAbsDiff \(logitsDiff)")
+        let manifest = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: dir.appendingPathComponent("tiny_forward_qwen4.json"))
+        ) as! [String: Any]
+        let expectedGreedy = manifest["greedy_next_tokens"] as! [Int]
+        #expect(caps.greedy == expectedGreedy, "qwen4 greedy tokens diverged")
+    }
+
     /// Same forward pass through the int4-quantized tiny model: exercises the
     /// MLX affine dequantization path (packed uint32 + scales/biases).
     @Test func tinyQuantizedModelMatchesMLX() throws {
