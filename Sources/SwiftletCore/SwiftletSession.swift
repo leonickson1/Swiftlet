@@ -96,7 +96,28 @@ public final class SwiftletSession: @unchecked Sendable {
         let tokenizer = try await AutoTokenizer.from(modelFolder: modelDir)
         encodeText = { tokenizer.encode(text: $0) }
         decodeTokens = { tokenizer.decode(tokens: $0) }
-        renderMessages = { try tokenizer.applyChatTemplate(messages: $0) }
+        // Thinking-family templates (Qwen3.6) end the generation prompt with
+        // "<think>\n"; instruct-family ones (Qwen3-Next-Instruct) don't.
+        // Continuation turns must match, or the model sees think tags it was
+        // never trained on and echoes chat markup into the reply.
+        let probe = (try? tokenizer.applyChatTemplate(messages: [["role": "user", "content": "hi"]])) ?? []
+        let thinkOpen = tokenizer.encode(text: "<think>\n")
+        usesThinkPrompt = !thinkOpen.isEmpty && probe.count >= thinkOpen.count
+            && Array(probe.suffix(thinkOpen.count)) == thinkOpen
+        // Qwen4's template opens a bare "<think>" and closes it itself only
+        // when rendered with enable_thinking=false (its "reasoning off").
+        let thinkTag = tokenizer.encode(text: "<think>")
+        let thinkSwitch = !usesThinkPrompt && !thinkTag.isEmpty && probe.count >= thinkTag.count
+            && Array(probe.suffix(thinkTag.count)) == thinkTag
+        if thinkSwitch {
+            renderMessages = {
+                try tokenizer.applyChatTemplate(messages: $0, tools: nil, additionalContext: ["enable_thinking": false])
+            }
+            closedThinkBlock = "<think></think>"
+        } else {
+            renderMessages = { try tokenizer.applyChatTemplate(messages: $0) }
+            closedThinkBlock = usesThinkPrompt ? "<think>\n\n</think>\n\n" : ""
+        }
         generationCleanupHook = nil
         print("[SwiftletSession] tokenizer ok; building Metal model...")
         do {
@@ -142,14 +163,6 @@ public final class SwiftletSession: @unchecked Sendable {
         }
         banned.subtract(generator.eosTokens)
         suppressedIds = banned
-        // Thinking-family templates (Qwen3.6) end the generation prompt with
-        // "<think>\n"; instruct-family ones (Qwen3-Next-Instruct) don't.
-        // Continuation turns must match, or the model sees think tags it was
-        // never trained on and echoes chat markup into the reply.
-        let probe = (try? tokenizer.applyChatTemplate(messages: [["role": "user", "content": "hi"]])) ?? []
-        let thinkOpen = tokenizer.encode(text: "<think>\n")
-        usesThinkPrompt = !thinkOpen.isEmpty && probe.count >= thinkOpen.count
-            && Array(probe.suffix(thinkOpen.count)) == thinkOpen
     }
 
     /// Dependency-injected construction for deterministic session-boundary
@@ -177,11 +190,16 @@ public final class SwiftletSession: @unchecked Sendable {
         self.renderMessages = renderMessages
         self.suppressedIds = suppressedIds
         self.usesThinkPrompt = usesThinkPrompt
+        self.closedThinkBlock = usesThinkPrompt ? "<think>\n\n</think>\n\n" : ""
         self.generationCleanupHook = generationCleanupHook
     }
 
     private let suppressedIds: Set<Int>
     private let usesThinkPrompt: Bool
+    /// The empty think block a continuation turn's generation prompt ends
+    /// with, matching the template's reasoning-off rendering ("" for
+    /// instruct-family templates).
+    private let closedThinkBlock: String
 
     // Conversation cache: the decode state persists across turns, so a
     // follow-up message only needs its own turn prefilled — without this,
@@ -412,8 +430,7 @@ public final class SwiftletSession: @unchecked Sendable {
         // the template's generation-prompt style: thinking-family templates
         // get the empty think block (reasoning off), instruct ones don't.
         let turn = "<|im_end|>\n<|im_start|>user\n" + (newUser["content"] ?? "")
-            + "<|im_end|>\n<|im_start|>assistant\n"
-            + (usesThinkPrompt ? "<think>\n\n</think>\n\n" : "")
+            + "<|im_end|>\n<|im_start|>assistant\n" + closedThinkBlock
         return encodeText(turn)
     }
 
