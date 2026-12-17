@@ -446,23 +446,26 @@ public final class SwiftletSession: @unchecked Sendable {
     private func sample(_ logitsIn: [Float], options: GenerationOptions,
                         generated: [Int], seen: [Int: Int], banEOS: Bool) -> Int {
         var logits = logitsIn
-        for t in suppressedIds { logits[t] = -.infinity }
+        let vocab = min(config.vocabSize, logits.count)
+        for t in suppressedIds where t >= 0 && t < vocab { logits[t] = -.infinity }
         if banEOS {
-            for t in generator.eosTokens { logits[t] = -.infinity }
+            for t in generator.eosTokens where t >= 0 && t < vocab { logits[t] = -.infinity }
         }
         if options.presencePenalty != 0 || options.frequencyPenalty != 0 {
-            for (t, n) in seen {
+            for (t, n) in seen where t >= 0 && t < vocab {
                 logits[t] -= options.presencePenalty + options.frequencyPenalty * Float(n)
             }
         }
-        let vocab = min(config.vocabSize, logits.count)
         // Hard loop-breaker: forbid completing an n-gram that already occurred,
-        // so no verbatim sequence can repeat (issue #13). Skipped in the
-        // degenerate case where it would ban the entire candidate set.
+        // so no verbatim sequence can repeat (issue #13). Skipped when banning
+        // would leave no finite candidate (e.g. every other token is already
+        // suppressed or masked), so greedy/sampling cannot fall back to a
+        // masked token or NaN probabilities.
         if options.noRepeatNGram >= 2 {
             let banned = Self.noRepeatNGramBanned(generated: generated, n: options.noRepeatNGram)
-            if !banned.isEmpty && banned.count < vocab {
-                for t in banned where t < logits.count { logits[t] = -.infinity }
+            if !banned.isEmpty,
+               (0..<vocab).contains(where: { !banned.contains($0) && logits[$0].isFinite }) {
+                for t in banned where t >= 0 && t < vocab { logits[t] = -.infinity }
             }
         }
         if options.temperature <= 0 {
