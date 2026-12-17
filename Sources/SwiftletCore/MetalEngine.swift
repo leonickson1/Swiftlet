@@ -773,24 +773,25 @@ public final class MetalEngine {
         var yStride: UInt32
         var zStride: UInt32
         var outStride: UInt32
+        var sigmoidGate: UInt32 = 0
     }
 
     /// gated_norm_mul over `tokens` with per-stream strides: the chunked
     /// recurrence reads y rows from the contiguous [T, row] staging block
     /// while z and the output stay slot-strided. One simdgroup per
-    /// (v-head, token).
+    /// (v-head, token). `sigmoidGate` for Qwen4.
     func encodeGatedNormMulBatch(
         _ enc: MTLComputeCommandEncoder, data: MTLBuffer, weight: MTLBuffer,
         nv: Int, dv: Int, eps: Float,
         yOff: Int, yStride: Int, zOff: Int, zStride: Int,
-        outOff: Int, outStride: Int, tokens: Int
+        outOff: Int, outStride: Int, tokens: Int, sigmoidGate: Bool = false
     ) throws {
         enc.setComputePipelineState(try pipeline("gated_norm_mul_batch"))
         var p = GatedNormBatchParams(
             nv: UInt32(nv), dv: UInt32(dv), eps: eps,
             yOff: UInt32(yOff), zOff: UInt32(zOff), outOff: UInt32(outOff),
             yStride: UInt32(yStride), zStride: UInt32(zStride),
-            outStride: UInt32(outStride)
+            outStride: UInt32(outStride), sigmoidGate: sigmoidGate ? 1 : 0
         )
         enc.setBuffer(data, offset: 0, index: 0)
         enc.setBuffer(weight, offset: 0, index: 1)

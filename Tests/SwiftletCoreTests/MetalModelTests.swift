@@ -427,4 +427,42 @@ import Testing
     @Test func gpuMatchesCPUOnQwen35Tiny() throws {
         try Self.compare("tiny-model-q35", baseline: Self.q35Baseline)
     }
+
+    /// Qwen4 on the GPU against the mlx-lm fixture's logits at every
+    /// position, one token at a time through the whole prompt: the streams,
+    /// the n-gram block (an EOS inside the prompt), and sparse attention once
+    /// the indexer budget is passed. Then multi-token prompt calls in
+    /// 7-token chunks: layer-major up to the first sparse query, token-major
+    /// after it, continued one token at a time.
+    @Test func gpuMatchesMLXOnQwen4Tiny() throws {
+        let fixtures = try SafetensorsFile(url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
+        let tokens = try fixtures.ints("input_ids")
+        let full = try fixtures.floats("logits")
+        let gpu = try QwenMetalModel(modelDir: Self.fixturesDir.appendingPathComponent("tiny-model-qwen4"))
+        let V = gpu.config.vocabSize
+        #expect(!gpu.sparseAttention(position: 15))
+        #expect(gpu.sparseAttention(position: tokens.count - 1))
+
+        func diff(_ logits: [Float], at p: Int) -> Float {
+            Self.maxAbsDiff(logits, Array(full[p * V..<(p + 1) * V]))
+        }
+        let state = QwenCPUModel.DecodeState()
+        for (p, t) in tokens.enumerated() {
+            let d = diff(try gpu.step([t], state: state), at: p)
+            #expect(d < 2e-3, "qwen4 GPU step \(p) logits maxAbsDiff \(d)")
+        }
+
+        gpu.prefillMode = .layerMajor(chunkTokens: 7)
+        var dense = 0
+        while !gpu.sparseAttention(position: dense) { dense += 1 }
+        let chunked = try gpu.step(Array(tokens[0..<dense]), state: QwenCPUModel.DecodeState())
+        #expect(diff(chunked, at: dense - 1) < 2e-3, "qwen4 GPU layer-major prompt logits")
+
+        let prompted = QwenCPUModel.DecodeState()
+        var logits = try gpu.step(Array(tokens[0..<30]), state: prompted)
+        #expect(diff(logits, at: 29) < 2e-3, "qwen4 GPU prompt call logits")
+        for p in 30..<tokens.count { logits = try gpu.step([tokens[p]], state: prompted) }
+        let d = diff(logits, at: tokens.count - 1)
+        #expect(d < 2e-3, "qwen4 GPU continuation after a prompt call, maxAbsDiff \(d)")
+    }
 }

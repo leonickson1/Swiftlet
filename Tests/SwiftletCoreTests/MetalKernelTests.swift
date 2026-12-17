@@ -836,6 +836,7 @@ import Testing
         struct GatedNormParams {
             var nv: UInt32; var dv: UInt32; var eps: Float
             var yOff: UInt32; var zOff: UInt32; var outOff: UInt32
+            var sigmoidGate: UInt32 = 0
         }
         let bufA = engine.makeBuffer(src)
         let perToken = try Self.runEncoded(engine) { enc in
