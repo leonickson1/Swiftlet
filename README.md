@@ -10,12 +10,15 @@
 [![Release](https://img.shields.io/github/v/release/leonickson1/Swiftlet)](https://github.com/leonickson1/Swiftlet/releases)
 [![35B](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Qwen3.6--35B--qpack-yellow)](https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-qpack)
 [![80B](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Qwen3--Next--80B--qpack-yellow)](https://huggingface.co/Leonickson/Qwen3-Next-80B-A3B-qpack)
+[![Qwen4](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Qwen4--35B--qpack-yellow)](https://huggingface.co/Leonickson/Qwen4-35B-A3B-qpack)
 [![Built with Claude Code](https://img.shields.io/badge/built%20with-Claude%20Code-D97757)](https://claude.com/claude-code)
 
 **Run 35B and 80B Qwen models on ordinary Apple devices, including iPhones.**
 
-Swiftlet is a Swift + Metal runtime for the Qwen3-Next and Qwen3.5/3.6 MoE
-hybrid model family. It keeps only the small dense core of a model resident in
+Built by [Monish Soundar Raj](https://monishsoundarraj.com).
+
+Swiftlet is a Swift + Metal runtime for the Qwen3-Next, Qwen3.5/3.6 and Qwen4
+MoE hybrid model family. It keeps only the small dense core of a model resident in
 memory and streams the routed Mixture-of-Experts weights from storage on
 demand. On a 24 GB M5 MacBook Air with v0.1.0:
 
@@ -51,6 +54,20 @@ Swiftlet decodes 3.6 to 4 times faster. llama.cpp b12359 with Q4_K_M weights,
 file-backed (`-lm mmap --repack 0`) and fitted to the GPU automatically; warm
 requests, mean of three runs. Swiftlet's outputs are token-for-token identical
 with the expert cache on or off.
+
+New: [Qwen4-35B-A3B, 4-bit](https://huggingface.co/Leonickson/Qwen4-35B-A3B-qpack)
+(29 GB on disk; build from source for now). Its 11.5 GB n-gram embedding table
+stays on the SSD like the experts, since each token reads only 16 rows of it,
+so the dense core in RAM is 1.6 GB. On a 48 GB M5 Pro MacBook Pro, same test:
+
+| Expert cache | Peak RAM | Prompt (prefill) | Decode |
+|---|---|---|---|
+| 2 GB | 3.9 GiB | 79 tok/s | 19 tok/s |
+| 8 GB (default) | 9.9 GiB | 68 tok/s | 19 tok/s |
+
+With a 0.25 GB cache and every expert miss read from the SSD, it runs in
+1.9 GiB at about 10 tok/s. `swiftlet chat` and the server run it with
+reasoning off.
 
 The [8-bit 35B](https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-8bit-qpack)
 (34 GB on disk) is the quality tier for Macs: on identical prompts it removes
@@ -117,6 +134,12 @@ swift build -c release
 .build/release/swiftlet-repack \
   --from-url https://pub-c0cfece2dbc340dbb2cd9d94310a7d68.r2.dev/qwen3.6-35b-8bit-qpack \
   --output ~/models/qwen3.6-35b-8bit.qpack
+
+# Or Qwen4-35B (29 GB on disk, about 3.9 GiB of RAM with a 2 GB cache;
+# needs this source build, and is on Hugging Face only for now):
+.build/release/swiftlet-repack \
+  --from-hf Leonickson/Qwen4-35B-A3B-qpack \
+  --output ~/models/qwen4-35b.qpack
 
 # The same containers are on Hugging Face (anonymous downloads are
 # rate-limited there, so the mirror is usually much faster):
