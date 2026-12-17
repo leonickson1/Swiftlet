@@ -97,6 +97,36 @@ struct ChatRequest: Decodable {
     let frequency_penalty: Float?
     let no_repeat_ngram: Int?
     let min_tokens: Int?
+    // Standard OpenAI field: seeds sampling so a request can be replayed.
+    // Decoded leniently so a non-integer value can be refused by its own
+    // name instead of failing the whole body as "malformed request".
+    let seed: SeedField?
+}
+
+/// `seed` as it arrived: the value when it is a JSON integer (null reads as
+/// absent), otherwise a description of what was sent, carried to the named
+/// refusal in `requestedSeed`. Codable would otherwise either drop the field
+/// silently or reject the body without naming the culprit.
+struct SeedField: Decodable {
+    let value: Int64?
+    let rejected: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            value = nil; rejected = nil
+        } else if let v = try? c.decode(Int64.self) {
+            value = v; rejected = nil
+        } else if let d = try? c.decode(Double.self) {
+            value = nil; rejected = "\(d)"
+        } else if let s = try? c.decode(String.self) {
+            value = nil; rejected = "\"\(s)\""
+        } else if let b = try? c.decode(Bool.self) {
+            value = nil; rejected = "\(b)"
+        } else {
+            value = nil; rejected = "a non-integer value"
+        }
+    }
 }
 
 let cliArgs = CommandLine.arguments
@@ -257,6 +287,22 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
         }
     }
     return request.max_tokens ?? request.max_completion_tokens ?? RequestLimits.defaultMaxNew
+}
+
+/// The sampler seed a request asks for: nil when absent or JSON null, the
+/// integer reinterpreted as the session's UInt64 seed otherwise. A value that
+/// is not a JSON integer is refused by the field's name — a seed the sampler
+/// cannot take would otherwise be dropped in silence, and the client would
+/// read an unreproducible stream as a reproducible one.
+@Sendable func requestedSeed(_ request: ChatRequest) throws -> UInt64? {
+    guard let field = request.seed else { return nil }
+    if let rejected = field.rejected {
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "seed must be an integer, got \(rejected)")
+    }
+    guard let value = field.value else { return nil }
+    return UInt64(bitPattern: value)
 }
 
 /// Decided from the request head alone, before any body byte is read: a
@@ -448,6 +494,18 @@ final class HTTPHandler: ChannelInboundHandler {
             respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
             return
         }
+        let seed: UInt64?
+        do {
+            seed = try requestedSeed(request)
+        } catch let refusal as RequestRefusal {
+            // Same stage as the budget refusal: before the prompt is rendered
+            // or queued, so a streaming request gets a real 400.
+            respondJSON(context, status: refusal.status, data: jsonData(["error": refusal.description]))
+            return
+        } catch {
+            respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
+            return
+        }
         let streaming = request.stream ?? false
         let id = "chatcmpl-\(UUID().uuidString.prefix(8))"
         let eventLoop = context.eventLoop
@@ -487,6 +545,7 @@ final class HTTPHandler: ChannelInboundHandler {
             if let n = request.no_repeat_ngram { o.noRepeatNGram = max(0, n) }
             if let m = request.min_tokens { o.minNew = max(0, m) }
             o.stopSequences = request.stop?.values ?? []
+            o.seed = seed
             return o
         }()
 
