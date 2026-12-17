@@ -235,9 +235,8 @@ public final class StreamingInstaller {
 
         // 2. Shard list + headers.
         var shardNames: [String] = []
-        if let idx = try source.smallFile("model.safetensors.index.json"),
-           let obj = try JSONSerialization.jsonObject(with: idx) as? [String: Any],
-           let weightMap = obj["weight_map"] as? [String: String] {
+        if let idx = try source.smallFile("model.safetensors.index.json") {
+            let weightMap = try Checkpoint.parseShardIndex(data: idx, path: "model.safetensors.index.json")
             shardNames = Array(Set(weightMap.values)).sorted()
         } else {
             shardNames = ["model.safetensors"]
