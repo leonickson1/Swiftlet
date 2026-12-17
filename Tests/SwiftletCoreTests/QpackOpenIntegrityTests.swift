@@ -164,4 +164,117 @@ import Testing
         let reader = try QpackExpertReader(containerDir: root)
         #expect(reader.layout.expertCount == 2)
     }
+
+    /// Updating `layout.json` while keeping `manifest.json` in sync isolates
+    /// layout validation from manifest file-size checks.
+    private static func rewriteLayout(_ layout: Qpack.Layout, in containerDir: URL) throws {
+        let layoutURL = containerDir.appendingPathComponent("packed_experts/layout.json")
+        let data = try JSONEncoder.sorted.encode(layout)
+        try data.write(to: layoutURL)
+
+        let manifestURL = containerDir.appendingPathComponent("manifest.json")
+        var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+        var files = manifest["files"] as! [String: Int]
+        files["packed_experts/layout.json"] = data.count
+        manifest["files"] = files
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+    }
+
+    @Test func negativeStrideAndExpertCountAreRefusedAtOpen() throws {
+        let out = try Self.repackedTiny()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let original = try Qpack.verify(containerDir: out)
+        let bogus = Qpack.Layout(
+            expertCount: -original.expertCount,
+            layerCount: original.layerCount,
+            expertStride: -original.expertStride,
+            sections: original.sections,
+            linearLayers: original.linearLayers
+        )
+        try Self.rewriteLayout(bogus, in: out)
+
+        do {
+            _ = try Qpack.verify(containerDir: out)
+            Issue.record("negative expertCount × negative expertStride passed verification")
+        } catch Qpack.Error.layoutMismatch {
+            // expected
+        } catch {
+            Issue.record("refused with \(error), not layoutMismatch")
+        }
+    }
+
+    @Test func sectionExceedingExpertStrideIsRefusedAtOpen() throws {
+        let out = try Self.repackedTiny()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let original = try Qpack.verify(containerDir: out)
+        let overflowed = Qpack.Section(
+            name: "gate_proj.weight",
+            dtype: "U32",
+            shape: [1],
+            offset: original.expertStride - 4,
+            size: 16
+        )
+        let bogus = Qpack.Layout(
+            expertCount: original.expertCount,
+            layerCount: original.layerCount,
+            expertStride: original.expertStride,
+            sections: [overflowed],
+            linearLayers: original.linearLayers
+        )
+        try Self.rewriteLayout(bogus, in: out)
+
+        do {
+            _ = try Qpack.verify(containerDir: out)
+            Issue.record("section extending past expertStride passed verification")
+        } catch Qpack.Error.layoutMismatch(let why) {
+            #expect(why.contains("gate_proj.weight"))
+        } catch {
+            Issue.record("refused with \(error), not layoutMismatch")
+        }
+    }
+
+    @Test func mismatchedLinearLayersCountIsRefusedAtOpen() throws {
+        let out = try Self.repackedTiny()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let original = try Qpack.verify(containerDir: out)
+        let bogus = Qpack.Layout(
+            expertCount: original.expertCount,
+            layerCount: original.layerCount,
+            expertStride: original.expertStride,
+            sections: original.sections,
+            linearLayers: Array(original.linearLayers.dropLast())
+        )
+        try Self.rewriteLayout(bogus, in: out)
+
+        do {
+            _ = try Qpack.verify(containerDir: out)
+            Issue.record("mismatched linearLayers count passed verification")
+        } catch Qpack.Error.layoutMismatch(let why) {
+            #expect(why.contains("linearLayers"))
+        } catch {
+            Issue.record("refused with \(error), not layoutMismatch")
+        }
+    }
+
+    @Test func missingLayoutFileIsRefusedAsMissingFile() throws {
+        let out = try Self.repackedTiny()
+        defer { try? FileManager.default.removeItem(at: out) }
+        try FileManager.default.removeItem(at: out.appendingPathComponent("packed_experts/layout.json"))
+
+        let manifestURL = out.appendingPathComponent("manifest.json")
+        var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+        var files = manifest["files"] as! [String: Int]
+        files.removeValue(forKey: "packed_experts/layout.json")
+        manifest["files"] = files
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+
+        do {
+            _ = try Qpack.verify(containerDir: out)
+            Issue.record("missing layout.json passed verification")
+        } catch Qpack.Error.missingFile(let path) {
+            #expect(path == "packed_experts/layout.json")
+        } catch {
+            Issue.record("refused with \(error), not missingFile")
+        }
+    }
 }
