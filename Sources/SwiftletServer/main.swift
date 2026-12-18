@@ -299,7 +299,10 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 /// only gates reading the reply, never running the request — and DNS rebinding
 /// serves an attacker's hostname from 127.0.0.1. An `Origin` naming a foreign
 /// page and a `Host` naming anything but this loopback server are each refused
-/// by name. Requests carrying neither header (curl, native SDKs) are untouched.
+/// by name. The `Host` check also lets through the names a container uses to
+/// reach this Mac (Open WebUI in Docker, as INSTALL.md sets it up): a rebinding
+/// page cannot send them, since its `Host` is always the attacker's own name.
+/// Requests carrying neither header (curl, native SDKs) are untouched.
 @Sendable func crossSiteRefusal(origin: String?, host: String?) -> RequestRefusal? {
     if let origin, !origin.isEmpty {
         // A browser's Origin is scheme://host[:port]; sandboxed iframes and
@@ -312,11 +315,12 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
         }
     }
     if let host, !host.isEmpty {
-        guard isLoopbackHostname(hostWithoutPort(host)) else {
+        let name = hostWithoutPort(host)
+        guard isLoopbackHostname(name) || isContainerHostAlias(name) else {
             return RequestRefusal(
                 status: .forbidden,
                 description: "Host \"\(host)\" is not a loopback name; this server "
-                    + "answers only 127.0.0.1, localhost and ::1")
+                    + "answers only 127.0.0.1, localhost, ::1 and host.docker.internal")
         }
     }
     return nil
@@ -329,6 +333,13 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     if n == "localhost" || n == "::1" || n == "[::1]" { return true }
     let parts = n.split(separator: ".", omittingEmptySubsequences: false)
     return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
+}
+
+/// The names Docker Desktop and Podman give a container for the host machine.
+/// Accepted in `Host` only: no browser page is served from them.
+@Sendable func isContainerHostAlias(_ name: String) -> Bool {
+    let n = name.lowercased()
+    return n == "host.docker.internal" || n == "host.containers.internal"
 }
 
 /// The host part of a `Host` header value: strips one trailing `:port`,

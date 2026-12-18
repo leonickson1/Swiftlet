@@ -75,6 +75,23 @@ import Testing
         }
     }
 
+    /// Open WebUI in Docker (INSTALL.md) reaches the server as
+    /// host.docker.internal; Podman's name is host.containers.internal.
+    @Test func containerHostAliasesAreAllowed() {
+        for host in [
+            "host.docker.internal:8080", "host.docker.internal",
+            "Host.Docker.Internal:8080", "host.containers.internal:8080",
+        ] {
+            #expect(crossSiteRefusal(origin: nil, host: host) == nil,
+                    "Host \(host) is how a container reaches this Mac")
+        }
+        // Only the exact names, not a lookalike an attacker could register.
+        #expect(crossSiteRefusal(origin: nil, host: "host.docker.internal.evil.example") != nil)
+        #expect(crossSiteRefusal(origin: nil, host: "evilhost.docker.internal") != nil)
+        // The alias is a Host allowance only, never a trusted Origin.
+        #expect(crossSiteRefusal(origin: "http://host.docker.internal:3000", host: nil) != nil)
+    }
+
     /// HTTP/1.0 clients may send no Host at all; that is not a rebinding.
     @Test func absentHostIsUntouched() {
         #expect(crossSiteRefusal(origin: nil, host: nil) == nil)
