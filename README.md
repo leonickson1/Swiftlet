@@ -1,5 +1,6 @@
 # Swiftlet
 
+<a href="https://trendshift.io/repositories/102405?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-102405" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/102405/daily?language=Swift" alt="leonickson1%2FSwiftlet | Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/102405?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-102405" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/102405/weekly?language=Swift" alt="leonickson1%2FSwiftlet | Trendshift" width="250" height="55"/></a>
 <a href="https://news.ycombinator.com/item?id=49158333" target="_blank" rel="noopener noreferrer"><img src="https://hackergit.org/badge/leonickson1/Swiftlet.svg?style=card" alt="Hacker News: 312 points, 141 comments" width="250" height="55"/></a>
 
