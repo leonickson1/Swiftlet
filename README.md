@@ -70,6 +70,12 @@ With a 0.25 GB cache and every expert miss read from the SSD, it runs in
 1.9 GiB at about 10 tok/s. `swiftlet chat` and the server run it with
 reasoning off.
 
+Community datapoint, by @MotherOfClamperl: a MacBook Air M1 (7-core GPU,
+16 GB) runs it with a 2 GB cache in 3.7 GiB with no swap, at about 15 tok/s
+prefill and 2.5 tok/s decode on prompts up to about 2,000 tokens. Longer
+prompts are slow for now: past the sparse-attention budget, prefill runs one
+token at a time, so an 8,674-token prompt took about an hour there (#78).
+
 The [8-bit 35B](https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-8bit-qpack)
 (34 GB on disk) is the quality tier for Macs: on identical prompts it removes
 the repetition artifacts the 4-bit build can show on longer writing tasks.
