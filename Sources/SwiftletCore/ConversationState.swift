@@ -222,10 +222,12 @@ public enum ConversationState {
         return nil
     }
 
+    /// Throws `unsupportedModel` for a model whose states this format cannot
+    /// hold; callers that save after a long run can ask before starting it.
     /// Version 2 has sections for KV rows, conv tails and delta states only.
     /// A Qwen4 state written without its other fields would restore and then
     /// continue from the wrong context, so both directions refuse the model.
-    static func requireRepresentable(_ config: QwenConfig) throws {
+    public static func requireRepresentable(_ config: QwenConfig) throws {
         guard !config.isQwen4, config.indexer == nil, config.ngram == nil else {
             throw ConversationStateError.unsupportedModel(
                 "Qwen4 states hold indexer and n-gram fields that snapshot format v\(formatVersion) does not carry")
