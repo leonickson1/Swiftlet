@@ -369,6 +369,67 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
         description: "request body exceeds this server's limit of \(limit) bytes")
 }
 
+/// Cross-site guard, decided from the head alone. The loopback bind does not
+/// stop a browser: a web page anywhere may POST here cross-site — a text/plain
+/// body is a "simple" CORS request, so no preflight asks permission, and CORS
+/// only gates reading the reply, never running the request — and DNS rebinding
+/// serves an attacker's hostname from 127.0.0.1. An `Origin` naming a foreign
+/// page and a `Host` naming anything but this loopback server are each refused
+/// by name. The `Host` check also lets through the names a container uses to
+/// reach this Mac (Open WebUI in Docker, as INSTALL.md sets it up): a rebinding
+/// page cannot send them, since its `Host` is always the attacker's own name.
+/// Requests carrying neither header (curl, native SDKs) are untouched.
+@Sendable func crossSiteRefusal(origin: String?, host: String?) -> RequestRefusal? {
+    if let origin, !origin.isEmpty {
+        // A browser's Origin is scheme://host[:port]; sandboxed iframes and
+        // file: pages send the literal "null", which is a foreign page too.
+        guard let originHost = URL(string: origin)?.host, isLoopbackHostname(originHost) else {
+            return RequestRefusal(
+                status: .forbidden,
+                description: "Origin \"\(origin)\" is not this server's own page; "
+                    + "cross-site requests are refused")
+        }
+    }
+    if let host, !host.isEmpty {
+        let name = hostWithoutPort(host)
+        guard isLoopbackHostname(name) || isContainerHostAlias(name) else {
+            return RequestRefusal(
+                status: .forbidden,
+                description: "Host \"\(host)\" is not a loopback name; this server "
+                    + "answers only 127.0.0.1, localhost, ::1 and host.docker.internal")
+        }
+    }
+    return nil
+}
+
+/// The names this loopback server answers to: localhost, IPv6 loopback with
+/// or without brackets, and any 127.0.0.0/8 dotted quad. Case-insensitive.
+@Sendable func isLoopbackHostname(_ name: String) -> Bool {
+    let n = name.lowercased()
+    if n == "localhost" || n == "::1" || n == "[::1]" { return true }
+    let parts = n.split(separator: ".", omittingEmptySubsequences: false)
+    return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
+}
+
+/// The names Docker Desktop and Podman give a container for the host machine.
+/// Accepted in `Host` only: no browser page is served from them.
+@Sendable func isContainerHostAlias(_ name: String) -> Bool {
+    let n = name.lowercased()
+    return n == "host.docker.internal" || n == "host.containers.internal"
+}
+
+/// The host part of a `Host` header value: strips one trailing `:port`,
+/// keeping bracketed IPv6 intact ("[::1]:8080" → "[::1]").
+@Sendable func hostWithoutPort(_ host: String) -> String {
+    if host.hasPrefix("[") {
+        guard let close = host.firstIndex(of: "]") else { return host }
+        return String(host[...close])
+    }
+    guard let colon = host.lastIndex(of: ":"),
+          !host[host.startIndex..<colon].contains(":") else { return host }
+    return String(host[host.startIndex..<colon])
+}
+
 /// `model` defaults to the served model's name. Tests pass it explicitly:
 /// top-level `main.swift` globals are not initialised when the executable
 /// module is imported by a test target, so reading `modelName` there yields a
@@ -475,7 +536,9 @@ final class HTTPHandler: ChannelInboundHandler {
             // it is read, including a pipelined request behind the refusal.
             guard !refused else { return }
             body = ByteBuffer()
-            if let refusal = requestBodyRefusal(contentLength: head.headers.first(name: "Content-Length")) {
+            if let refusal = requestBodyRefusal(contentLength: head.headers.first(name: "Content-Length"))
+                ?? crossSiteRefusal(origin: head.headers.first(name: "Origin"),
+                                    host: head.headers.first(name: "Host")) {
                 requestHead = nil
                 refuse(context, refusal)
                 return
