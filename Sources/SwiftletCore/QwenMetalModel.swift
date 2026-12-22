@@ -418,6 +418,37 @@ public final class QwenMetalModel {
             scratchBudgetBytes: Self.prefillScratchBudgetBytes)
     }
 
+    /// Hidden rows a prefill sweep may hold, one buffer per chunk, released
+    /// with the prompt: 4,096 tokens on Qwen4-35B, whose rows are four
+    /// streams wide, and 16,384 on Qwen3.6-35B.
+    #if os(iOS)
+    static let prefillSweepBudgetBytes = 32 << 20
+    #else
+    static let prefillSweepBudgetBytes = 128 << 20
+    #endif
+
+    /// Tokens per sweep in place of the automatic choice (tests, A/B runs).
+    var prefillSweepOverride: Int?
+
+    /// Whole chunks whose hidden rows fit the budget, at least one.
+    static func prefillSweepTokens(chunk: Int, rowBytes: Int, budgetBytes: Int) -> Int {
+        max(1, budgetBytes / max(1, chunk * rowBytes)) * chunk
+    }
+
+    /// How many prompt tokens each layer runs over before the next layer.
+    /// A cache smaller than one pass over the layers has evicted a layer's
+    /// experts by the time the next chunk returns to it, so going chunk by
+    /// chunk reads nearly the whole model again per chunk (Qwen4-35B, 2 GB
+    /// cache, 8,674 tokens: 259 GB). A sweep reads them once. With every
+    /// expert resident there is nothing to save, and a sweep is one chunk.
+    func prefillSweepTokens(chunk: Int) -> Int {
+        if let o = prefillSweepOverride { return max(chunk, o) }
+        guard let cache = expertCache,
+              cache.slotCount < config.numHiddenLayers * config.numExperts else { return chunk }
+        return Self.prefillSweepTokens(
+            chunk: chunk, rowBytes: config.residualWidth * 4, budgetBytes: Self.prefillSweepBudgetBytes)
+    }
+
     // MARK: Fast path (split DeltaNet layout): one command buffer per layer.
     struct Regions {
         var x0 = 0, qkv = 0, z = 0, b = 0, a = 0, conv = 0, gb = 0
@@ -2679,6 +2710,8 @@ extension QwenMetalModel {
         var union: [Int]
         var buffers: [Int: MTLBuffer]
         var perToken: [(picks: [(Int, Float)], weights: [Float])]
+        /// The chunk's hidden rows, which the experts' output is added to.
+        var hidden: MTLBuffer
     }
 
     /// Where the chunked DeltaNet recurrence stages its contiguous
@@ -2905,55 +2938,74 @@ extension QwenMetalModel {
     }
 
     /// Splits the prompt into chunks of at most `chunkCapacity` tokens and
-    /// prefills each chunk layer-major. Only the final chunk projects logits
-    /// (the S1a single-LM-head property).
+    /// prefills them layer-major, a sweep of `prefillSweepTokens` at a time.
+    /// Only the final chunk projects logits (the S1a single-LM-head property).
     func prefillLayerMajor(
         _ tokens: [Int], state: QwenCPUModel.DecodeState, chunkCapacity: Int,
         shouldCancel: () -> Bool = { false }
     ) throws -> [Float] {
+        let chunks = stride(from: 0, to: tokens.count, by: chunkCapacity).map {
+            Array(tokens[$0..<min($0 + chunkCapacity, tokens.count)])
+        }
+        let perSweep = prefillSweepTokens(chunk: chunkCapacity) / chunkCapacity
+        // Rows for the chunks after the first, the same ones for every sweep:
+        // what a command buffer used stays alive until the step returns.
+        // Shorter sweeps if memory is short.
+        var hidden = [prefillHiddenBuf!]
+        while hidden.count < min(perSweep, chunks.count), let rows = engine.device.makeBuffer(
+            length: chunkCapacity * config.residualWidth * 4,
+            options: [.storageModeShared, .hazardTrackingModeUntracked]) { hidden.append(rows) }
+        defer { prefillHiddenBuf = hidden[0] }
         var logits: [Float] = []
-        var start = 0
-        while start < tokens.count {
-            // Each chunk is its own group of command buffers; a cancelled
-            // prefill is abandoned here between chunks, before the next one.
-            try checkGenerationCancellation(shouldCancel)
-            let end = min(start + chunkCapacity, tokens.count)
-            logits = try prefillChunkLayerMajor(
-                Array(tokens[start..<end]), state: state,
-                projectLogits: end == tokens.count
-            )
-            start = end
+        var next = 0
+        while next < chunks.count {
+            let end = min(next + hidden.count, chunks.count)
+            logits = try prefillSweepLayerMajor(
+                Array(chunks[next..<end]), hidden: hidden, state: state,
+                projectLogits: end == chunks.count, shouldCancel: shouldCancel)
+            next = end
         }
         return logits
     }
 
-    /// One chunk, layer-major. The buffer sequence per chunk is exactly the
-    /// decode per-token shape (one buffer per layer, one tail), each buffer
-    /// now carrying every chunk token's work for that layer in per-token
-    /// slots. Within a layer, tokens are encoded in ascending order so the
-    /// conv history, recurrence state, and KV appends advance exactly as the
-    /// token-major path does. A chunk with a query past Qwen4's indexer
-    /// budget splits each attention layer's buffer in two, as the token step
-    /// does, to score the picked key blocks on the CPU in between.
-    private func prefillChunkLayerMajor(
-        _ chunk: [Int], state: QwenCPUModel.DecodeState, projectLogits: Bool
+    /// One sweep, layer-major: each layer runs over every chunk, in order,
+    /// before the next layer does. The buffer sequence per chunk is exactly
+    /// the decode per-token shape (one buffer per layer, and one tail for the
+    /// sweep), each buffer now carrying every chunk token's work for that
+    /// layer in per-token slots. Within a layer, tokens are encoded in
+    /// ascending order so the conv history, recurrence state, and KV appends
+    /// advance exactly as the token-major path does. The chunks take turns in
+    /// the scratch slots, so a chunk's experts, pending when its buffer ends,
+    /// are always encoded first in the next one; only the hidden rows, one
+    /// buffer per chunk in `hidden`, live from layer to layer. A chunk with a
+    /// query past Qwen4's indexer budget splits each attention layer's buffer
+    /// in two, as the token step does, to score the picked key blocks on the
+    /// CPU in between.
+    ///
+    /// Cancellation is checked before every chunk of every layer. A cancelled
+    /// or failed sweep leaves some layers ahead of others: like a token
+    /// abandoned halfway, its DecodeState must be discarded.
+    private func prefillSweepLayerMajor(
+        _ chunks: [[Int]], hidden: [MTLBuffer], state: QwenCPUModel.DecodeState,
+        projectLogits: Bool, shouldCancel: () -> Bool
     ) throws -> [Float] {
         let cfg = config
         let D = cfg.hiddenSize
-        let S = chunk.count
+        try checkGenerationCancellation(shouldCancel)
         if boundStateID != ObjectIdentifier(state) || state.position == 0 {
             boundStateID = ObjectIdentifier(state)
             if state.position == 0 { resetGPUState() }
         }
-        let basePosition = state.position
 
-        for (t, token) in chunk.enumerated() {
-            let h0 = try embeddingRow(token)
-            // Every residual stream starts from the embedding (Qwen4 has 4).
-            for k in 0..<cfg.hcCount {
-                h0.withUnsafeBufferPointer {
-                    prefillHiddenBuf!.contents().advanced(by: (t * cfg.residualWidth + k * D) * 4)
-                        .copyMemory(from: $0.baseAddress!, byteCount: D * 4)
+        for (c, chunk) in chunks.enumerated() {
+            for (t, token) in chunk.enumerated() {
+                let h0 = try embeddingRow(token)
+                // Every residual stream starts from the embedding (Qwen4 has 4).
+                for k in 0..<cfg.hcCount {
+                    h0.withUnsafeBufferPointer {
+                        hidden[c].contents().advanced(by: (t * cfg.residualWidth + k * D) * 4)
+                            .copyMemory(from: $0.baseAddress!, byteCount: D * 4)
+                    }
                 }
             }
         }
@@ -2963,11 +3015,21 @@ extension QwenMetalModel {
         // cache holds full top-k picks for in every layer.
         let keepTokens = expertCache.map {
             max(1, $0.slotCount / max(1, cfg.numHiddenLayers * cfg.numExpertsPerTok))
-        } ?? S
+        } ?? 0
 
-        for li in 0..<cfg.numHiddenLayers {
+        /// The current layer's picks for every token of the sweep so far.
+        var layerPicks: [[Int]] = []
+        for turn in 0..<cfg.numHiddenLayers * chunks.count {
+            let (li, c) = turn.quotientAndRemainder(dividingBy: chunks.count)
+            if turn > 0 { try checkGenerationCancellation(shouldCancel) }
+            if c == 0 { layerPicks = [] }
+            let chunk = chunks[c]
+            let S = chunk.count
+            // Every chunk but the last is as long as the first.
+            let basePosition = state.position + c * chunks[0].count
+            prefillHiddenBuf = hidden[c]
             let L = layers[li]
-            let fl = fastLayers[li]
+            let fl = fastLayers[li] // fresh copy: ensureKVCapacity may have swapped buffers
             let pleRows = try fl.ple.map { try pleEmbeddingRows($0, tokens: chunk, layer: li, state: state) }
 
             if let delta = L.delta {
@@ -3073,31 +3135,32 @@ extension QwenMetalModel {
             if let cache = expertCache {
                 let bufs = try fetchExperts(cache, layer: li, experts: union)
                 for (i, e) in union.enumerated() { buffers[e] = bufs[i] }
-                if projectLogits && prefillDemotesUnion {
-                    var keep = Set<Int>()
-                    for t in max(0, S - keepTokens)..<S { keep.formUnion(perToken[t].picks.map { $0.0 }) }
-                    cache.demote(layer: li, experts: union.filter { !keep.contains($0) })
+                layerPicks += perToken.map { $0.picks.map { $0.0 } }
+                if projectLogits && prefillDemotesUnion && c == chunks.count - 1 {
+                    let keep = Set(layerPicks.suffix(keepTokens).joined())
+                    cache.demote(layer: li, experts: Set(layerPicks.joined()).subtracting(keep).sorted())
                 }
             }
             pending = PendingChunkMoE(
-                layer: li, union: union, buffers: buffers, perToken: perToken)
+                layer: li, union: union, buffers: buffers, perToken: perToken, hidden: hidden[c])
         }
 
-        // Tail: flush the last layer's experts for the whole chunk; only the
+        // Tail: flush the last layer's experts for the last chunk; only the
         // prompt's final token also needs final norm + vocabulary projection.
         let (cb, enc) = beginStepCommandBuffer()
         if let p = pending { try phase(.moe) { try encodeChunkMoE(enc, p) } }
         if projectLogits {
             try phase(.lmHead) {
-                try encFinalLMHead(enc, slot: prefillSlot(S - 1))
+                try encFinalLMHead(enc, slot: prefillSlot(chunks.last!.count - 1))
             }
             activeStepCounters?.logitProjections += 1
         }
         enc.endEncoding()
         commitAndWait(cb)
 
-        state.position += S
-        activeStepCounters?.tokensProcessed += S
+        let processed = chunks.reduce(0) { $0 + $1.count }
+        state.position += processed
+        activeStepCounters?.tokensProcessed += processed
 
         guard projectLogits else { return [] }
         return readLogits()
@@ -3230,6 +3293,10 @@ extension QwenMetalModel {
     /// fully in parallel, and each token's weighted accumulation uses the
     /// legacy pick order, keeping numerics identical to the token-major path.
     private func encodeChunkMoE(_ enc: MTLComputeCommandEncoder, _ pend: PendingChunkMoE) throws {
+        // The buffer being encoded may already belong to the next chunk.
+        let current = prefillHiddenBuf
+        prefillHiddenBuf = pend.hidden
+        defer { prefillHiddenBuf = current }
         let cfg = config
         let D = cfg.hiddenSize, inter = cfg.moeIntermediateSize
         let shInter = cfg.sharedExpertIntermediateSize
