@@ -299,14 +299,15 @@ import Testing
         }
         #expect(model.firstCallEntered)
 
-        let resetStarted = Date()
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        // Timed around the call itself: after the await, this task may first
+        // have to wait for a thread while other suites hold the test pool.
+        let resetSeconds = await withCheckedContinuation { (done: CheckedContinuation<TimeInterval, Never>) in
             DispatchQueue.global().async {
+                let started = Date()
                 session.resetConversation()
-                done.resume()
+                done.resume(returning: Date().timeIntervalSince(started))
             }
         }
-        let resetSeconds = Date().timeIntervalSince(resetStarted)
         #expect(resetSeconds < 1.0, "reset waited \(resetSeconds)s for the interrupted reply")
 
         // A cooperative cancellation ends the stream cleanly; the session reports
