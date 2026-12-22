@@ -24,6 +24,7 @@ import Tokenizers
         #expect(kind(QwenConfig.Error.invalidField("num_experts must be > 0")) == "config")
         #expect(kind(Checkpoint.Error.malformedConfig(path: "/m/config.json", reason: "not an object")) == "config")
         #expect(kind(Checkpoint.Error.unsupportedQuantMode(mode: "mxfp4", module: "quantization")) == "config")
+        #expect(kind(Checkpoint.Error.hfQuantizedCheckpoint(source: "config.json", algorithm: "fp8")) == "config")
         #expect(kind(Checkpoint.Error.unsupportedBits(3)) == "config")
         #expect(kind(Checkpoint.Error.unexpectedQuantTensor(
             key: "model.layers.0.mlp.switch_mlp.gate_proj.global_scale",
@@ -40,7 +41,7 @@ import Tokenizers
         #expect(kind(Qpack.Error.missingFile("packed_experts/layer_02.bin")) == "container")
         #expect(kind(Qpack.Error.sizeMismatch(path: "model.safetensors", expected: 2, actual: 1)) == "container")
         #expect(kind(Qpack.Error.layoutMismatch("layer_01.bin")) == "container")
-        #expect(kind(SafetensorsFile.Error.malformedHeader) == "container")
+        #expect(kind(SafetensorsFile.Error.malformedHeader("x")) == "container")
         #expect(kind(SafetensorsFile.Error.missingTensor("x")) == "container")
         #expect(kind(SafetensorsFile.Error.unsupportedDtype("I2", tensor: "x")) == "container")
         #expect(kind(MetalShardStore.Error.mapFailed("model.safetensors")) == "container")

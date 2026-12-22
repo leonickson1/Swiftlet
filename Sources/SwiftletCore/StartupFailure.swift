@@ -77,7 +77,7 @@ public enum StartupFailure: Swift.Error, CustomStringConvertible, Equatable, Sen
         case let checkpoint as Checkpoint.Error:
             switch checkpoint {
             case .malformedConfig, .unsupportedQuantMode, .unsupportedBits,
-                 .unexpectedQuantTensor:
+                 .unexpectedQuantTensor, .hfQuantizedCheckpoint:
                 return .config(reason)
             case .missingConfig, .missingTensor, .badShape:
                 return .container(reason)
