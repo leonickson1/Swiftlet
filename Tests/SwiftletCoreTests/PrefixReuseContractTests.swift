@@ -15,7 +15,8 @@ import Tokenizers
 /// fail, and did against the string-keyed reuse this replaces (a warm
 /// thinking-family turn held an empty think block that a cold prefill of the
 /// same transcript does not).
-@Suite struct PrefixReuseContract {
+/// Serialized for the reason ConversationStateTests is: its cases load whole models.
+@Suite(.serialized) struct PrefixReuseContract {
     private static let fixturesDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
