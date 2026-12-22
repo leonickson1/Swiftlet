@@ -11,7 +11,8 @@ import Testing
 /// ships one, so each test builds its own: a copy of `fixtures/tiny-model-q4`
 /// in a temporary directory, hashed the way the script hashes a container, so
 /// the digests always match the files they cover.
-@Suite struct ModelIdentitySchemeTests {
+/// Serialized for the reason ConversationStateTests is: its cases load whole models.
+@Suite(.serialized) struct ModelIdentitySchemeTests {
     static let q4 = ConversationStateTests.q4
 
     /// A copy of tiny-model-q4 (config.json + model.safetensors) in its own
