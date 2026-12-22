@@ -7,7 +7,9 @@ import SwiftletCore
 /// line naming the kind, and the kind's exit code. Neither case reaches
 /// Metal (the tokenizer loader and `QwenConfig` refuse first), so this runs
 /// on any Mac that can build the package.
-@Suite struct ServerStartupTests {
+/// Serialized: each case blocks a test thread while a server process runs, and
+/// the timing-sensitive session tests wait on the same threads.
+@Suite(.serialized) struct ServerStartupTests {
     private final class BundleMarker {}
 
     private static let fixturesDir = URL(fileURLWithPath: #filePath)
