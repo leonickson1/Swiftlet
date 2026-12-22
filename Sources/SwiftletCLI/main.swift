@@ -310,6 +310,8 @@ func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawI
     FileHandle.standardError.write(Data("loading tokenizer + model...\n".utf8))
     let tokenizer: Tokenizer? = rawIds == nil ? try await AutoTokenizer.from(modelFolder: url) : nil
     let model = try loadInferenceModel(url)
+    // Refuse before generating, not after it: this state could not be written.
+    if saveStatePath != nil { try ConversationState.requireRepresentable(model.config) }
 
     var ids: [Int]
     if let rawIds {

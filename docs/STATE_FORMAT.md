@@ -112,6 +112,15 @@ or a boundary shift changes the digest.
 
 ## Refusals
 
+**Qwen4 is not covered.** Its states also hold the indexer's keys, the n-gram
+token history and the n-gram conv history, for which v2 has no section kinds.
+`snapshot(of:)` and `restoreState(from:)` refuse a Qwen4 model as
+`unsupportedModel(...)` before reading anything else, and
+`generate --save-state` refuses before it generates. Switching between live
+Qwen4 states on one Metal instance does work: `bindState` moves the n-gram
+conv history with the rest, and the other fields never leave the state.
+Covering Qwen4 in the file means new section kinds, so a version bump.
+
 `restoreState(from:)` throws `ConversationStateError`, in this order, and
 restores nothing on any failure:
 
