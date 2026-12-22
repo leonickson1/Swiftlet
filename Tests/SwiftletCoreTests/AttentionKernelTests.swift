@@ -191,4 +191,59 @@ import Testing
     @Test func attentionKernelsMatchCPUCoreOddHeadDim() throws {
         try Self.compare(Geometry(H: 4, KVH: 2, hd: 18, rot: 6), seed: 37, past: 9)
     }
+
+    /// Each token attends over its own listed cache rows, bitwise as if those
+    /// rows had been gathered to the front of a cache of their own. The lists
+    /// differ in length: every row, a scattered subset, and fewer rows than
+    /// the attend has simdgroups.
+    @Test(arguments: [Geometry(H: 4, KVH: 2, hd: 128, rot: 32), Geometry(H: 4, KVH: 2, hd: 18, rot: 6)])
+    func pickedAttendMatchesGatheredRows(geo: Geometry) throws {
+        let engine = try MetalEngine()
+        let H = geo.H, KVH = geo.KVH, hd = geo.hd
+        let rowFloats = KVH * hd
+        let cached = 133
+        var rng = MetalKernelTests.Rand(41)
+        let k = (0..<cached * rowFloats).map { _ in rng.float() }
+        let v = (0..<cached * rowFloats).map { _ in rng.float() }
+        let picks = [Array(0..<cached), (0..<cached).filter { $0 % 3 != 1 }, [2, 70, 131]]
+
+        let qOff = 0, qoutOff = H * hd, outOff = qoutOff + H * 2 * hd
+        let stride = outOff + H * hd
+        let scratch = (0..<picks.count * stride).map { _ in rng.float() }
+
+        func run(_ encode: (MTLComputeCommandEncoder, MTLBuffer) throws -> Void) throws -> [Float] {
+            let data = engine.makeBuffer(scratch)
+            let cb = engine.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            do { try encode(enc, data) } catch { enc.endEncoding(); throw error }
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            #expect(cb.status == .completed, "attention kernel command buffer failed")
+            return Array(UnsafeBufferPointer(
+                start: data.contents().bindMemory(to: Float.self, capacity: scratch.count),
+                count: scratch.count))
+        }
+
+        let expected = try run { enc, data in
+            for (t, rows) in picks.enumerated() {
+                let gather = { (src: [Float]) in rows.flatMap { src[$0 * rowFloats..<($0 + 1) * rowFloats] } }
+                try engine.encodeAttnDecode(
+                    enc, data: data, kCache: engine.makeBuffer(gather(k)), vCache: engine.makeBuffer(gather(v)),
+                    heads: H, kvHeads: KVH, headDim: hd, kvLen: rows.count,
+                    qOff: t * stride + qOff, qoutOff: t * stride + qoutOff, outOff: t * stride + outOff)
+            }
+        }
+        let list = engine.device.makeBuffer(
+            length: MetalEngine.pickListLength(picks) * 4, options: .storageModeShared)!
+        MetalEngine.writePickList(picks, to: list)
+        let actual = try run { enc, data in
+            try engine.encodeAttnDecodePicked(
+                enc, data: data, kCache: engine.makeBuffer(k), vCache: engine.makeBuffer(v), picks: list,
+                heads: H, kvHeads: KVH, headDim: hd,
+                qOff: qOff, qoutOff: qoutOff, outOff: outOff, slotStride: stride, tokens: picks.count)
+        }
+        #expect(actual.map(\.bitPattern) == expected.map(\.bitPattern),
+                "hd=\(hd): picked attend diverges bitwise from attending over gathered rows")
+    }
 }

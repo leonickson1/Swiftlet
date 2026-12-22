@@ -467,6 +467,9 @@ public final class QwenMetalModel {
     /// gathered for the dense decode kernel; grown on demand.
     var sparseIdxBuf, sparseKBuf, sparseVBuf: MTLBuffer?
     var sparseRows = 0
+    /// The same for a prefill chunk: each token's picked positions, read in
+    /// place by the attend rather than gathered.
+    var prefillPicksBuf: MTLBuffer?
     var reg = Regions()
     var boundStateID: ObjectIdentifier?
     struct PendingMoE {
@@ -2844,6 +2847,63 @@ extension QwenMetalModel {
             slotStride: reg.total, tokens: n)
     }
 
+    /// Writes a sparse chunk's row lists, one per token, growing the buffer
+    /// on demand. Only called between command buffers.
+    private func writePrefillPicks(_ picks: [[Int]]) throws {
+        let bytes = MetalEngine.pickListLength(picks) * 4
+        if (prefillPicksBuf?.length ?? 0) < bytes {
+            guard let buffer = engine.device.makeBuffer(
+                length: bytes, options: [.storageModeShared, .hazardTrackingModeUntracked])
+            else { throw RuntimeError.kvCacheAllocationFailed(layer: -1, rows: bytes / 4) }
+            prefillPicksBuf = buffer
+        }
+        MetalEngine.writePickList(picks, to: prefillPicksBuf!)
+    }
+
+    /// Reads the chunk's indexer rows back and appends their keys to the
+    /// layer's indexer state; returns the rows, whose queries pick blocks.
+    private func appendIndexerKeys(
+        _ indexer: IndexerGPU, layer li: Int, basePosition: Int, tokens n: Int,
+        state: QwenCPUModel.DecodeState
+    ) -> [Float] {
+        let ix = config.indexer!
+        let qk = (0..<n).flatMap { readSlot(prefillSlot($0), reg.idx, (ix.heads + 1) * ix.headDim) }
+        QwenCPUModel.indexerAppend(
+            qk: qk, S: n, past: basePosition, config: config, kNorm: indexer.kNorm,
+            keys: &state.indexerKeys[li, default: []],
+            blocks: &state.indexerBlockKeys[li, default: []])
+        return qk
+    }
+
+    /// The chunk's attends, output projections and residual adds, ending on
+    /// a barrier. One batched causal attend: token t reads cache rows
+    /// [0, basePosition + t + 1), a kvLen the kernel derives from the token
+    /// grid, or with `picked` the rows `writePrefillPicks` listed for it.
+    /// Every row the youngest token can see must have landed.
+    private func encChunkAttentionFinish(
+        _ enc: MTLComputeCommandEncoder, attn: AttnGPU, layer li: Int,
+        basePosition: Int, tokens n: Int, picked: Bool
+    ) throws {
+        if picked {
+            let cfg = config
+            let fl = fastLayers[li] // fresh copy: ensureKVCapacity may have swapped buffers
+            try engine.encodeAttnDecodePicked(
+                enc, data: prefillScratchBuf!, kCache: fl.kCache!, vCache: fl.vCache!, picks: prefillPicksBuf!,
+                heads: cfg.numAttentionHeads, kvHeads: cfg.numKeyValueHeads, headDim: cfg.headDim,
+                qOff: reg.qprep, qoutOff: reg.qout, outOff: reg.att,
+                slotStride: reg.total, tokens: n)
+        } else {
+            try encChunkAttentionAttend(enc, layer: li, basePosition: basePosition, tokens: n)
+        }
+        barrier(enc)
+        try engine.encodeGemvBatch(
+            enc, attn.oProj, x: prefillScratchBuf!, y: prefillScratchBuf!,
+            slots: chunkGemvSlots(n, src: reg.att, dst: reg.r))
+        barrier(enc)
+        try encChunkResidualAdd(enc, tokens: n)
+        barrier(enc)
+    }
+
     /// Splits the prompt into chunks of at most `chunkCapacity` tokens and
     /// prefills each chunk layer-major. Only the final chunk projects logits
     /// (the S1a single-LM-head property).
@@ -2853,28 +2913,16 @@ extension QwenMetalModel {
     ) throws -> [Float] {
         var logits: [Float] = []
         var start = 0
-        // Qwen4 queries past the indexer's budget read picked key blocks,
-        // which only the token step does: chunks stop before the first one.
-        var dense = 0
-        while dense < tokens.count, !sparseAttention(position: state.position + dense) { dense += 1 }
-        while start < dense {
+        while start < tokens.count {
             // Each chunk is its own group of command buffers; a cancelled
             // prefill is abandoned here between chunks, before the next one.
             try checkGenerationCancellation(shouldCancel)
-            let end = min(start + chunkCapacity, dense)
+            let end = min(start + chunkCapacity, tokens.count)
             logits = try prefillChunkLayerMajor(
                 Array(tokens[start..<end]), state: state,
                 projectLogits: end == tokens.count
             )
             start = end
-        }
-        for index in dense..<tokens.count {
-            try checkGenerationCancellation(shouldCancel)
-            logits = try stepOne(
-                tokens[index], state: state, projectLogits: index == tokens.count - 1,
-                shouldCancel: shouldCancel)
-            state.position += 1
-            activeStepCounters?.tokensProcessed += 1
         }
         return logits
     }
@@ -2884,7 +2932,9 @@ extension QwenMetalModel {
     /// now carrying every chunk token's work for that layer in per-token
     /// slots. Within a layer, tokens are encoded in ascending order so the
     /// conv history, recurrence state, and KV appends advance exactly as the
-    /// token-major path does.
+    /// token-major path does. A chunk with a query past Qwen4's indexer
+    /// budget splits each attention layer's buffer in two, as the token step
+    /// does, to score the picked key blocks on the CPU in between.
     private func prefillChunkLayerMajor(
         _ chunk: [Int], state: QwenCPUModel.DecodeState, projectLogits: Bool
     ) throws -> [Float] {
@@ -2945,8 +2995,11 @@ extension QwenMetalModel {
                 // semantics hold because position order, not encode order,
                 // indexes the cache.
                 let attn = L.attn!
+                // Sparse queries are the ones past a position, so the
+                // chunk's last token decides.
+                let sparse = attn.indexer != nil && sparseAttention(position: basePosition + S - 1)
                 try ensureKVCapacity(li, rows: basePosition + S)
-                let (cb, enc) = beginStepCommandBuffer()
+                var (cb, enc) = beginStepCommandBuffer()
                 if let p = pending {
                     try phase(.moe) { try encodeChunkMoE(enc, p) }
                     pending = nil
@@ -2967,33 +3020,34 @@ extension QwenMetalModel {
                     barrier(enc)
                     try encChunkAttentionPrep(
                         enc, layer: li, basePosition: basePosition, tokens: S)
-                    barrier(enc)
-                    // One batched causal attend: token t reads cache rows
-                    // [0, basePosition + t + 1), a kvLen the kernel derives
-                    // from the token grid; the barrier above guarantees
-                    // every row the youngest token can see has landed.
-                    try encChunkAttentionAttend(
-                        enc, layer: li, basePosition: basePosition, tokens: S)
-                    barrier(enc)
-                    try engine.encodeGemvBatch(
-                        enc, attn.oProj, x: prefillScratchBuf!, y: prefillScratchBuf!,
-                        slots: chunkGemvSlots(S, src: reg.att, dst: reg.r))
-                    barrier(enc)
-                    try encChunkResidualAdd(enc, tokens: S)
-                    barrier(enc)
+                    if !sparse {
+                        barrier(enc)
+                        try encChunkAttentionFinish(
+                            enc, attn: attn, layer: li, basePosition: basePosition, tokens: S, picked: false)
+                    }
+                }
+                if sparse, let indexer = attn.indexer {
+                    enc.endEncoding()
+                    commitAndWait(cb)
+                    let qk = appendIndexerKeys(indexer, layer: li, basePosition: basePosition, tokens: S, state: state)
+                    let picks = QwenCPUModel.indexerPicks(
+                        qk: qk, S: S, past: basePosition, config: cfg, qNorm: indexer.qNorm,
+                        blocks: state.indexerBlockKeys[li] ?? [])
+                    try writePrefillPicks(
+                        picks.enumerated().map { t, picked in picked ?? Array(0...basePosition + t) })
+                    (cb, enc) = beginStepCommandBuffer()
+                    try phase(.attention) {
+                        try encChunkAttentionFinish(
+                            enc, attn: attn, layer: li, basePosition: basePosition, tokens: S, picked: true)
+                    }
                 }
                 try phase(.router) {
                     try encChunkRouterProbe(enc, moeGate: L.moe.gate, fl: fl, tokens: S)
                 }
                 enc.endEncoding()
                 commitAndWait(cb)
-                if let indexer = attn.indexer {
-                    let ix = cfg.indexer!
-                    let qk = (0..<S).flatMap { readSlot(prefillSlot($0), reg.idx, (ix.heads + 1) * ix.headDim) }
-                    QwenCPUModel.indexerAppend(
-                        qk: qk, S: S, past: basePosition, config: cfg, kNorm: indexer.kNorm,
-                        keys: &state.indexerKeys[li, default: []],
-                        blocks: &state.indexerBlockKeys[li, default: []])
+                if !sparse, let indexer = attn.indexer {
+                    _ = appendIndexerKeys(indexer, layer: li, basePosition: basePosition, tokens: S, state: state)
                 }
                 gapScope(\.gapKVMirrorSeconds) {
                     appendKVMirror(state, layer: li, position: basePosition, count: S)
