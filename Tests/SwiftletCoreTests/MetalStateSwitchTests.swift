@@ -9,7 +9,10 @@ import Testing
 /// positions). Before `bindState` the buffers were only re-zeroed at
 /// position 0, so a second live state — or a state at position > 0 that had
 /// never been bound — continued from the wrong recurrence.
-@Suite struct MetalStateSwitchTests {
+///
+/// Serialized: every case loads whole fixture models, and run side by side they
+/// would hold the test pool that the timing-sensitive session tests wait on.
+@Suite(.serialized) struct MetalStateSwitchTests {
     static let fixturesDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
@@ -116,8 +119,8 @@ import Testing
     @Test func interleavedQwen4StatesMatchIsolatedRuns() throws {
         let dir = Self.fixturesDir.appendingPathComponent("tiny-model-qwen4")
         let gpu = try QwenMetalModel(modelDir: dir)
-        let count = 40
-        #expect(gpu.sparseAttention(position: count - 1))
+        let count = 22  // three queries past the indexer budget
+        #expect(gpu.sparseAttention(position: count - 3) && !gpu.sparseAttention(position: count - 4))
         let a = (0..<count).map { ($0 * 7 + 3) % 100 + 1 }
         let b = (0..<count).map { ($0 * 11 + 5) % 100 + 1 }
         let refA = try Self.isolated(gpu, a).logits

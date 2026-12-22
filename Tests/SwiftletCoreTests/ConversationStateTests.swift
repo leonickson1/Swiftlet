@@ -6,7 +6,9 @@ import Testing
 /// restored into a fresh model instance, continuing bitwise; anything that
 /// does not belong to this model, version, geometry, dtype, or capacity is
 /// refused, and so is any live state a reader could not restore.
-@Suite struct ConversationStateTests {
+/// Serialized: every case loads whole fixture models, and run side by side they
+/// would hold the test pool that the timing-sensitive session tests wait on.
+@Suite(.serialized) struct ConversationStateTests {
     static let fixturesDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
