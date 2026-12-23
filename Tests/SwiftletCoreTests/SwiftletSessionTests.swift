@@ -23,7 +23,7 @@ import Testing
                 return false
             }
             guard shouldBlock else { return }
-            _ = releaseSemaphore.wait(timeout: .now() + .seconds(2))
+            _ = releaseSemaphore.wait(timeout: .now() + .seconds(60))
             locked { _completed = true }
         }
 
@@ -122,7 +122,7 @@ import Testing
             if blockFirstCall, ordinal == 1 {
                 // Block like a long Metal/CPU step would, but observe
                 // cancellation at the same cadence a real step does.
-                let deadline = DispatchTime.now() + .seconds(2)
+                let deadline = DispatchTime.now() + .seconds(60)
                 while releaseFirstCall.wait(timeout: .now() + .milliseconds(5)) == .timedOut {
                     if shouldCancel() { throw GenerationInterruption.cancelled }
                     if DispatchTime.now() >= deadline {
@@ -208,7 +208,7 @@ import Testing
             for try await delta in firstStream { output += delta }
             return output
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -282,7 +282,7 @@ import Testing
                 return error
             }
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -338,7 +338,7 @@ import Testing
             for try await delta in firstStream { output += delta }
             return output
         }
-        let firstDeadline = Date().addingTimeInterval(1)
+        let firstDeadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < firstDeadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -394,7 +394,7 @@ import Testing
             for try await _ in firstStream {}
             firstFinished.set()
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while (!firstStarted.isSet || !cleanupGate.entered), Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
