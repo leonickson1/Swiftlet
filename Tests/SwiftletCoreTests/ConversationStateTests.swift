@@ -566,6 +566,39 @@ import Testing
         #expect(try gpu.snapshot(of: clean) == before, "a cancellation before any layer changed the state")
     }
 
+    /// The same for a prefill sweep, which runs each layer over several chunks
+    /// before the next layer: cancelled between two chunks of one layer, or
+    /// between two layers, it leaves a state no writer accepts. Cancelled
+    /// before its first buffer, it leaves the state as it was.
+    @Test func refusesStateLeftByACancelledSweep() throws {
+        let gpu = try QwenMetalModel(modelDir: Self.q4)
+        gpu.prefillMode = .layerMajor(chunkTokens: 4)
+        gpu.prefillSweepOverride = 16
+        let more = (0..<16).map { ($0 * 37 + 5) % 100 }
+        func cancelled(at stop: Int) throws -> (state: QwenCPUModel.DecodeState, before: Data) {
+            let state = QwenCPUModel.DecodeState()
+            _ = try gpu.step(Self.prompt, state: state)
+            let before = try gpu.snapshot(of: state)
+            var calls = 0
+            #expect(throws: GenerationInterruption.self) {
+                _ = try gpu.step(more, state: state, shouldCancel: { calls += 1; return calls == stop })
+            }
+            #expect(state.position == Self.prompt.count)
+            return (state, before)
+        }
+        // The first check is on entry; every later one follows a buffer.
+        let untouched = try cancelled(at: 1)
+        #expect(!untouched.state.tainted)
+        #expect(try gpu.snapshot(of: untouched.state) == untouched.before)
+        for stop in [2, 3, 6] {
+            let left = try cancelled(at: stop)
+            #expect(left.state.tainted, "cancelled at check \(stop), the state is not marked")
+            #expect(throws: ConversationStateError.inconsistentState("step threw mid-token")) {
+                _ = try gpu.snapshot(of: left.state)
+            }
+        }
+    }
+
     /// A live state whose fields do not fit its position is refused by the
     /// writer with the shape problem a reader would otherwise call corrupt.
     @Test func refusesMisShapedLiveState() throws {
