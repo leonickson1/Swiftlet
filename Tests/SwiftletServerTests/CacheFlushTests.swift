@@ -64,7 +64,7 @@ import Testing
     private func makeSession(_ model: ProbeModel) -> SwiftletSession {
         SwiftletSession(
             testingModel: model, modelDir: model.modelDir,
-            encodeText: { _ in [30] },
+            encodeText: { _ in [20] }, // the ids renderMessages gives this turn
             decodeTokens: { _ in "A" },
             renderMessages: { messages in
                 switch messages.count {
@@ -145,7 +145,7 @@ import Testing
                 request(base, path: "v1/cache/flush", method: "GET"))
             #expect((getResponse as? HTTPURLResponse)?.statusCode == 404)
             _ = try await URLSession.shared.data(for: chat(base, messages: next))
-            #expect(model.calls == [[10], [65], [30], [65]], "GET must leave the warm continuation intact")
+            #expect(model.calls == [[10], [65], [20], [65]], "GET must leave the warm continuation intact")
 
             let (data, response) = try await URLSession.shared.data(for:
                 request(base, path: "v1/cache/flush"))
@@ -155,7 +155,7 @@ import Testing
             #expect(json["flushed"] as? Bool == true)
 
             _ = try await URLSession.shared.data(for: chat(base, messages: last))
-            #expect(model.calls == [[10], [65], [30], [65], [10, 65, 20, 65, 40], [65]],
+            #expect(model.calls == [[10], [65], [20], [65], [10, 65, 20, 65, 40], [65]],
                     "POST must discard the warm state and prefill the complete transcript")
         }
     }
@@ -195,7 +195,7 @@ import Testing
             #expect(session.lastMetrics.generatedTokens == 1)
 
             _ = try await URLSession.shared.data(for: chat(base, messages: next))
-            #expect(model.calls == [[10], [65], [30], [65], [10, 65, 20], [65]],
+            #expect(model.calls == [[10], [65], [20], [65], [10, 65, 20], [65]],
                     "the request after cancellation must prefill the complete transcript")
         }
     }
