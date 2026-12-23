@@ -73,7 +73,7 @@ reasoning off.
 Community datapoint, by @MotherOfClamperl: a MacBook Air M1 (7-core GPU,
 16 GB) runs it with a 2 GB cache in 3.7 GiB with no swap, at about 15 tok/s
 prefill and 2.5 tok/s decode on prompts up to about 2,000 tokens. Longer
-prompts prefill at a similar rate: 8,674 tokens took 8.4 minutes (17 tok/s) on
+prompts prefill at a similar rate: 8,674 tokens took 6.7 minutes (21 tok/s) on
 an M1 Mac mini (8-core GPU, 16 GB) with the same cache.
 
 The [8-bit 35B](https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-8bit-qpack)
@@ -191,8 +191,10 @@ routes every token to 10 of 512 experts (80B) or 8 of 256 (35B). Swiftlet:
   routing is strongly local within a response, so an 8 GB cache serves 92
   percent (35B) and 83 percent (80B) of expert loads;
 - reads a prompt layer by layer in chunks of up to 512 tokens with tiled
-  kernels, so each layer's experts are read once per prompt, with output
-  identical bit for bit to processing the prompt token by token;
+  kernels. Each layer runs over several chunks before the next one, so its
+  experts are read once per 4,096 prompt tokens on Qwen4-35B (16,384 on
+  Qwen3.6-35B). Output is identical bit for bit to processing the prompt
+  token by token;
 - runs the whole forward pass on Metal with runtime-compiled shaders, so no
   Metal toolchain is needed at build time and the same code ships on iOS.
 

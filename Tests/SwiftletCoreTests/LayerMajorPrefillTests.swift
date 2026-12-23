@@ -496,4 +496,129 @@ import Testing
         MetalModelTests.expectMatchingKV(
             sequentialState, layerMajorState, label: "qpack layer-major continuation")
     }
+
+    // MARK: - Layer sweeps over several chunks
+
+    /// How many tokens one sweep covers: whole chunks, as many as their
+    /// hidden rows fit the budget, never less than one.
+    @Test func sweepTokensAreWholeChunksWithinTheBudget() {
+        func sweep(_ chunk: Int, _ rowBytes: Int, _ budget: Int) -> Int {
+            QwenMetalModel.prefillSweepTokens(chunk: chunk, rowBytes: rowBytes, budgetBytes: budget)
+        }
+        #expect(sweep(512, 32 << 10, 128 << 20) == 4096)
+        #expect(sweep(512, 8 << 10, 128 << 20) == 16384)
+        #expect(sweep(500, 32 << 10, 128 << 20) == 4000)
+        #expect(sweep(512, 32 << 10, 1 << 20) == 512)
+        #expect(sweep(1, 32 << 10, 0) == 1)
+    }
+
+    /// Running each layer over several chunks before the next layer is pure
+    /// reordering: chunk by chunk is the reference, bit for bit, for logits,
+    /// KV rows, the indexer's and n-gram block's state, and the next token.
+    /// Every chunk still costs one buffer per layer; only the tails merge,
+    /// one per sweep.
+    @Test(arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"])
+    func sweepsMatchChunkByChunk(modelName: String) throws {
+        let dir = Self.fixturesDir.appendingPathComponent(modelName)
+        let fixtures = try SafetensorsFile(
+            url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
+        let tokens = try fixtures.ints("input_ids")
+        let chunk = 7
+        let model = try QwenMetalModel(modelDir: dir)
+        model.prefillMode = .layerMajor(chunkTokens: chunk)
+
+        func run(sweep: Int) throws -> (logits: [Float], state: QwenCPUModel.DecodeState, buffers: Int, next: [Float]) {
+            model.prefillSweepOverride = sweep
+            let state = QwenCPUModel.DecodeState()
+            let logits = try model.step(tokens, state: state)
+            MetalModelTests.expectInstrumentation(
+                model.lastStepMetrics, tokens: tokens.count, label: "\(modelName) sweep=\(sweep)")
+            let buffers = model.lastStepMetrics.commandBuffersCommitted
+            return (logits, state, buffers, try model.step([11], state: state))
+        }
+        let reference = try run(sweep: chunk)
+        let chunks = (tokens.count + chunk - 1) / chunk
+        for sweep in [3 * chunk, tokens.count + chunk] {
+            let label = "\(modelName) sweep=\(sweep)"
+            let swept = try run(sweep: sweep)
+            #expect(swept.logits.map(\.bitPattern) == reference.logits.map(\.bitPattern),
+                    "\(label): logits diverge bitwise")
+            #expect(swept.next.map(\.bitPattern) == reference.next.map(\.bitPattern),
+                    "\(label): continuation diverges bitwise")
+            MetalModelTests.expectMatchingKV(reference.state, swept.state, label: label)
+            #expect(swept.state.indexerKeys == reference.state.indexerKeys, "\(label): indexer keys diverged")
+            #expect(swept.state.indexerBlockKeys == reference.state.indexerBlockKeys, "\(label): block keys diverged")
+            #expect(swept.state.ngramPrevious == reference.state.ngramPrevious, "\(label): n-gram history diverged")
+            let sweeps = (tokens.count + sweep - 1) / sweep
+            #expect(swept.buffers == reference.buffers - chunks + sweeps, "\(label): only the tails should merge")
+        }
+    }
+
+    /// On a cache smaller than one pass over the layers, a prompt of several
+    /// chunks reads each expert it routes to once, not once per chunk. The
+    /// experts the last tokens chose are what decode finds resident.
+    @Test func sweepReadsEachExpertOnce() throws {
+        let src = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tiny-q4-sweep-\(UUID().uuidString).qpack")
+        defer { try? FileManager.default.removeItem(at: out) }
+        var repacker = QpackRepacker(checkpointDir: src, outputDir: out)
+        repacker.log = { _ in }
+        try repacker.repack()
+        let whole = try QwenMetalModel(modelDir: out, cacheBudgetGB: 0.05)
+        let pass = whole.config.numHiddenLayers * whole.config.numExperts
+        #expect(whole.expertCache!.slotCount >= pass)
+        #expect(whole.prefillSweepTokens(chunk: 4) == 4, "a cache holding every expert gains nothing from a sweep")
+
+        // 24 of the model's 64 experts, counting each slot as Metal allocates
+        // it: room for the last layer's 8 beside the 14 kept for the others.
+        let slotBytes = whole.engine.device.makeBuffer(
+            length: whole.expertCache!.stride, options: .storageModeShared)!.allocatedSize
+        let budgetGB = Double(24 * slotBytes) / 1_073_741_824
+        let tokens = (0..<24).map { ($0 * 37 + 5) % 100 }
+        func run(sweep: Int?) throws -> (misses: Int, routed: Int, logits: [Float], resident: Bool) {
+            let model = try QwenMetalModel(modelDir: out, cacheBudgetGB: budgetGB)
+            let cache = model.expertCache!
+            #expect(cache.slotCount < pass)
+            model.prefillMode = .layerMajor(chunkTokens: 4)
+            model.prefillSweepOverride = sweep
+            var routed = Set<[Int]>()
+            var last: [Int: [Int]] = [:]
+            model.routedExpertObserver = { layer, experts in
+                for e in experts { routed.insert([layer, e]) }
+                last[layer] = experts
+            }
+            let logits = try model.step(tokens, state: QwenCPUModel.DecodeState())
+            let resident = last.allSatisfy { layer, experts in
+                experts.allSatisfy { cache.residentSlot(layer: layer, expert: $0) != nil }
+            }
+            return (cache.misses, routed.count, logits, resident)
+        }
+        let chunked = try run(sweep: 4)
+        let swept = try run(sweep: nil)
+        #expect(chunked.misses > chunked.routed, "the cache is too large to show re-reads")
+        #expect(swept.misses == swept.routed, "read \(swept.misses) experts for \(swept.routed) distinct ones")
+        #expect(swept.logits.map(\.bitPattern) == chunked.logits.map(\.bitPattern))
+        #expect(swept.resident, "the last token's experts were evicted before decode")
+    }
+
+    /// A sweep can be cancelled between any two of its buffers, and what it
+    /// leaves behind does not reach a conversation started afterwards.
+    @Test func cancelledSweepLeavesTheModelUsable() throws {
+        let model = try QwenMetalModel(modelDir: Self.fixturesDir.appendingPathComponent("tiny-model-q4"))
+        model.prefillMode = .layerMajor(chunkTokens: 4)
+        model.prefillSweepOverride = 16
+        let tokens = (0..<16).map { ($0 * 37 + 5) % 100 }
+        let expected = try model.step(tokens, state: QwenCPUModel.DecodeState())
+        var polls = 0
+        _ = try model.step(tokens, state: QwenCPUModel.DecodeState(), shouldCancel: { polls += 1; return false })
+        #expect(polls >= 4 * model.config.numHiddenLayers, "polled \(polls) times over 4 chunks")
+
+        var left = polls / 2
+        #expect(throws: GenerationInterruption.self) {
+            _ = try model.step(tokens, state: QwenCPUModel.DecodeState(), shouldCancel: { left -= 1; return left < 0 })
+        }
+        let after = try model.step(tokens, state: QwenCPUModel.DecodeState())
+        #expect(after.map(\.bitPattern) == expected.map(\.bitPattern), "a cancelled sweep changed the next prompt")
+    }
 }
