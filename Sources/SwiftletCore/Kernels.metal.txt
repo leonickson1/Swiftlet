@@ -870,9 +870,20 @@ kernel void attn_kv_append(
 // headDim % 4 == 0 (cache rows are 16-byte aligned then; q is preloaded
 // into registers either way, so scratch offsets never need alignment); odd
 // head dims keep the lane-strided scalar loop. Per-lane accumulators and
-// the threadgroup tile cover headDim <= 256.
+// the threadgroup tile cover headDim <= 256. `rowAt` maps the j-th row
+// attended to its cache row: j itself, or a pick list's entry.
 #define ATTN_DECODE_SG 8
 
+struct EveryRow {
+    uint operator()(uint j) const { return j; }
+};
+
+struct ListedRow {
+    device const uint *rows;
+    uint operator()(uint j) const { return rows[j]; }
+};
+
+template <typename RowAt>
 inline void attn_decode_head(
     device float *data,
     device const float *kCache,
@@ -880,7 +891,8 @@ inline void attn_decode_head(
     uint kvHeads, uint headDim, uint kvLen,
     uint qOff, uint gateOff, uint outOff, uint kvHead,
     uint sg, uint lane,
-    threadgroup float *tgM, threadgroup float *tgS, threadgroup float4 *tgAcc)
+    threadgroup float *tgM, threadgroup float *tgS, threadgroup float4 *tgAcc,
+    RowAt rowAt)
 {
     device const float *q = data + qOff;
     const float scale = metal::rsqrt(float(headDim));
@@ -903,7 +915,7 @@ inline void attn_decode_head(
     }
 
     for (uint sj = sg; sj < kvLen; sj += ATTN_DECODE_SG) {
-        const ulong row = (ulong(sj) * kvHeads + kvHead) * headDim;
+        const ulong row = (ulong(rowAt(sj)) * kvHeads + kvHead) * headDim;
         float dot = 0;
         if (vec) {
             device const float4 *kr = (device const float4 *)(kCache + row);
@@ -1015,7 +1027,7 @@ kernel void attn_decode_gqa(
         p.qoutOff + head * 2 * p.headDim + p.headDim,
         p.outOff + head * p.headDim,
         head / (p.heads / p.kvHeads),
-        sg, lane, tgM, tgS, tgAcc);
+        sg, lane, tgM, tgS, tgAcc, EveryRow());
 }
 
 // ===== Small glue kernels so a token needs few command buffers. =====
@@ -1455,7 +1467,36 @@ kernel void attn_decode_gqa_batch(
         p.qoutOff + b + head * 2 * p.headDim + p.headDim,
         p.outOff + b + head * p.headDim,
         head / (p.heads / p.kvHeads),
-        sg, lane, tgM, tgS, tgAcc);
+        sg, lane, tgM, tgS, tgAcc, EveryRow());
+}
+
+// attn_decode_gqa_batch with each token attending over its own listed cache
+// rows (Qwen4 past the indexer's budget): picks[t]..picks[t + 1] bound token
+// t's entries in the same buffer. p.position is unused.
+kernel void attn_decode_gqa_picked(
+    device float       *data   [[buffer(0)]],
+    device const float *kCache [[buffer(1)]],
+    device const float *vCache [[buffer(2)]],
+    constant AttnDecodeBatchParams &p [[buffer(3)]],
+    device const uint  *picks  [[buffer(4)]],
+    uint3 tpg [[thread_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgM[ATTN_DECODE_SG];
+    threadgroup float tgS[ATTN_DECODE_SG];
+    threadgroup float4 tgAcc[ATTN_DECODE_SG * 64];
+    const uint head = tpg.y;
+    if (head >= p.heads) return;
+    const uint b = tpg.z * p.stride;
+    const uint first = picks[tpg.z];
+    attn_decode_head(
+        data, kCache, vCache, p.kvHeads, p.headDim, picks[tpg.z + 1] - first,
+        p.qOff + b + head * p.headDim,
+        p.qoutOff + b + head * 2 * p.headDim + p.headDim,
+        p.outOff + b + head * p.headDim,
+        head / (p.heads / p.kvHeads),
+        sg, lane, tgM, tgS, tgAcc, ListedRow{picks + first});
 }
 
 // delta_pre over n token slots: slot t adds t*stride to every offset;

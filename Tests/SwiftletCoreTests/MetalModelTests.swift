@@ -432,8 +432,8 @@ import Testing
     /// position, one token at a time through the whole prompt: the streams,
     /// the n-gram block (an EOS inside the prompt), and sparse attention once
     /// the indexer budget is passed. Then multi-token prompt calls in
-    /// 7-token chunks: layer-major up to the first sparse query, token-major
-    /// after it, continued one token at a time.
+    /// 7-token chunks, dense and then into the sparse queries, continued one
+    /// token at a time.
     @Test func gpuMatchesMLXOnQwen4Tiny() throws {
         let fixtures = try SafetensorsFile(url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
         let tokens = try fixtures.ints("input_ids")

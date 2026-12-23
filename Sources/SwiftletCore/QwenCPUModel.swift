@@ -712,6 +712,7 @@ public final class QwenCPUModel {
         rope(&q, S: S, heads: nh, offset: past, headDim: hd, config: cfg)
         let scale = 1 / Float(hd).squareRoot()
         var picks: [[Int]?] = []
+        var dots = [Float](repeating: 0, count: nh * (blocks.count / hd))
         for s in 0..<S {
             let p = past + s
             let complete = (p + 1) / r
@@ -719,22 +720,30 @@ public final class QwenCPUModel {
                 picks.append(nil)
                 continue
             }
+            // One product per query, whatever S is, so a query scores (and
+            // picks) the same in a chunk as on its own.
+            q.withUnsafeBufferPointer {
+                cblas_sgemm(
+                    CblasRowMajor, CblasNoTrans, CblasTrans,
+                    Int32(nh), Int32(complete), Int32(hd),
+                    1, $0.baseAddress! + s * nh * hd, Int32(hd), blocks, Int32(hd),
+                    0, &dots, Int32(complete)
+                )
+            }
             var scored: [(block: Int, score: Float)] = []
             scored.reserveCapacity(complete)
             for b in 0..<complete {
                 var score: Float = 0
-                for head in 0..<nh {
-                    var dot: Float = 0
-                    for i in 0..<hd { dot += q[(s * nh + head) * hd + i] * blocks[b * hd + i] }
-                    score += max(dot, 0)
-                }
+                for head in 0..<nh { score += max(dots[head * complete + b], 0) }
                 scored.append((b, score * scale))
             }
             scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.block < $1.block }
             var positions: [Int] = []
-            for pick in scored.prefix(ix.blockTopK) { positions += pick.block * r..<(pick.block + 1) * r }
+            for block in scored.prefix(ix.blockTopK).map(\.block).sorted() {
+                positions += block * r..<(block + 1) * r
+            }
             positions += complete * r..<p + 1
-            picks.append(positions.sorted())
+            picks.append(positions)
         }
         return picks
     }

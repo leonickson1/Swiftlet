@@ -281,6 +281,62 @@ import Testing
         }
     }
 
+    /// Qwen4 queries past the indexer's budget run in chunks like the rest of
+    /// the prompt. The fixture prompt is dense up to position 18, so chunks of
+    /// 7 are dense, mixed, then sparse, and end on a single-token chunk. The
+    /// token-major schedule is the reference, bit for bit: logits, KV rows,
+    /// indexer keys, and the next token. A chunk holding a sparse query costs
+    /// one more buffer per attention layer, for the picks scored in between.
+    @Test func sparseQueriesPrefillInChunks() throws {
+        let dir = Self.fixturesDir.appendingPathComponent("tiny-model-qwen4")
+        let fixtures = try SafetensorsFile(
+            url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
+        let tokens = try fixtures.ints("input_ids")
+
+        let tokenMajor = try QwenMetalModel(modelDir: dir)
+        tokenMajor.prefillMode = .tokenMajor
+        let reference = QwenCPUModel.DecodeState()
+        let referenceLogits = try tokenMajor.step(tokens, state: reference)
+        let mlx = Array(try fixtures.floats("logits").suffix(tokenMajor.config.vocabSize))
+        let attentionLayers = (0..<tokenMajor.config.numHiddenLayers)
+            .filter { !tokenMajor.config.isLinearLayer($0) }.count
+
+        let model = try QwenMetalModel(modelDir: dir)
+        var continued: [(chunk: Int, logits: [Float])] = []
+        for chunkTokens in [7, 16, 64] {
+            let label = "qwen4 chunk=\(chunkTokens)"
+            model.prefillMode = .layerMajor(chunkTokens: chunkTokens)
+            let state = QwenCPUModel.DecodeState()
+            let logits = try model.step(tokens, state: state)
+            let metrics = model.lastStepMetrics
+
+            #expect(logits.map(\.bitPattern) == referenceLogits.map(\.bitPattern),
+                    "\(label): logits diverge bitwise from token-major")
+            let mlxDiff = MetalModelTests.maxAbsDiff(logits, mlx)
+            #expect(mlxDiff < 2e-3, "\(label): MLX logits maxAbsDiff \(mlxDiff)")
+
+            MetalModelTests.expectInstrumentation(metrics, tokens: tokens.count, label: label)
+            let ends = stride(from: 0, to: tokens.count, by: chunkTokens).map {
+                min($0 + chunkTokens, tokens.count)
+            }
+            let sparseChunks = ends.filter { model.sparseAttention(position: $0 - 1) }.count
+            #expect(metrics.commandBuffersCommitted
+                    == MetalModelTests.commandBuffersPerToken * ends.count + attentionLayers * sparseChunks,
+                    "\(label): command buffers do not follow the chunks")
+
+            MetalModelTests.expectMatchingKV(reference, state, label: label)
+            #expect(state.indexerKeys == reference.indexerKeys, "\(label): indexer keys diverged")
+            #expect(state.indexerBlockKeys == reference.indexerBlockKeys, "\(label): block keys diverged")
+            #expect(state.ngramPrevious == reference.ngramPrevious, "\(label): n-gram history diverged")
+            continued.append((chunkTokens, try model.step([11], state: state)))
+        }
+        let next = try tokenMajor.step([11], state: reference)
+        for (chunk, logits) in continued {
+            #expect(logits.map(\.bitPattern) == next.map(\.bitPattern),
+                    "qwen4 chunk=\(chunk): continuation diverges bitwise")
+        }
+    }
+
     // MARK: - Expert unions vs the S1b-a oracle
 
     /// The layer-major path must route every (token, layer) exactly as the
