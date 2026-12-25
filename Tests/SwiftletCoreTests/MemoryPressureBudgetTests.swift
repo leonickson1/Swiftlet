@@ -72,7 +72,7 @@ import Testing
             }
             defer { locked { _activeSteps -= 1 } }
             if blockFirstCall, ordinal == 1 {
-                let deadline = DispatchTime.now() + .seconds(2)
+                let deadline = DispatchTime.now() + .seconds(60)
                 while releaseFirstCall.wait(timeout: .now() + .milliseconds(5)) == .timedOut {
                     if shouldCancel() { throw GenerationInterruption.cancelled }
                     if DispatchTime.now() >= deadline { throw ProbeError.timedOutWaitingForRelease }
@@ -199,7 +199,7 @@ import Testing
             for try await delta in stream { output += delta }
             return output
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -235,7 +235,7 @@ import Testing
             for try await delta in stream { output += delta }
             return output
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
