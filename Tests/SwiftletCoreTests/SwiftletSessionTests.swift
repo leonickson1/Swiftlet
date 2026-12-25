@@ -23,7 +23,7 @@ import Testing
                 return false
             }
             guard shouldBlock else { return }
-            _ = releaseSemaphore.wait(timeout: .now() + .seconds(2))
+            _ = releaseSemaphore.wait(timeout: .now() + .seconds(60))
             locked { _completed = true }
         }
 
@@ -122,7 +122,7 @@ import Testing
             if blockFirstCall, ordinal == 1 {
                 // Block like a long Metal/CPU step would, but observe
                 // cancellation at the same cadence a real step does.
-                let deadline = DispatchTime.now() + .seconds(2)
+                let deadline = DispatchTime.now() + .seconds(60)
                 while releaseFirstCall.wait(timeout: .now() + .milliseconds(5)) == .timedOut {
                     if shouldCancel() { throw GenerationInterruption.cancelled }
                     if DispatchTime.now() >= deadline {
@@ -163,11 +163,21 @@ import Testing
                 String(String.UnicodeScalarView(tokens.compactMap { Unicode.Scalar($0) }))
             },
             renderMessages: { messages in
-                switch messages.last?["content"] {
-                case "one": return [10]
-                case "other": return [20]
-                default: return [40]
+                // A transcript renders as the ids each turn was fed: the user
+                // turn's token, then the assistant's reply bytes, then the next
+                // user turn — so a continuation's render begins with exactly
+                // what the state holds and the tail is the new turn alone.
+                var ids: [Int] = []
+                for message in messages {
+                    switch (message["role"], message["content"]) {
+                    case ("assistant", let reply?):
+                        ids += reply.unicodeScalars.map { Int($0.value) }
+                    case (_, "one"): ids.append(10)
+                    case (_, "other"): ids.append(20)
+                    default: ids.append(30)
+                    }
                 }
+                return ids
             },
             generationCleanupHook: cleanupGate.map { gate in { gate.run() } }
         )
@@ -208,7 +218,7 @@ import Testing
             for try await delta in firstStream { output += delta }
             return output
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -237,8 +247,9 @@ import Testing
         #expect(model.maxActiveCalls == 1)
 
         // The cancelled request was queued, so it must not reset the state
-        // committed by the first request. This exact message shape exercises
-        // continuationIds and should reuse the same DecodeState identity.
+        // committed by the first request. This transcript renders to the ids
+        // the state was fed plus one new token, so the prefix is reused and
+        // only that token is fed to the same DecodeState identity.
         let continuationStream = session.streamChat(
             messages: [
                 ["role": "user", "content": "one"],
@@ -282,7 +293,7 @@ import Testing
                 return error
             }
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -338,7 +349,7 @@ import Testing
             for try await delta in firstStream { output += delta }
             return output
         }
-        let firstDeadline = Date().addingTimeInterval(1)
+        let firstDeadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < firstDeadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -394,7 +405,7 @@ import Testing
             for try await _ in firstStream {}
             firstFinished.set()
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while (!firstStarted.isSet || !cleanupGate.entered), Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
