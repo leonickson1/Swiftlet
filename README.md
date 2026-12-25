@@ -21,7 +21,8 @@ Built by [Monish Soundar Raj](https://monishsoundarraj.com).
 Swiftlet is a Swift + Metal runtime for the Qwen3-Next, Qwen3.5/3.6 and Qwen4
 MoE hybrid model family. It keeps only the small dense core of a model resident in
 memory and streams the routed Mixture-of-Experts weights from storage on
-demand. On a 24 GB M5 MacBook Air with v0.1.0:
+demand. On a 24 GB M5 MacBook Air with v0.1.0, and Qwen4-35B on a 48 GB M5 Pro
+MacBook Pro built from source:
 
 | Model | Disk | Dense core (always in RAM) | Expert cache | Peak RAM | Prompt (prefill) | Decode |
 |---|---|---|---|---|---|---|
@@ -29,6 +30,14 @@ demand. On a 24 GB M5 MacBook Air with v0.1.0:
 | | | | 8 GB (default) | 9.5 GiB | 69 tok/s | 17 tok/s |
 | [Qwen3-Next-80B-A3B, 4-bit](https://huggingface.co/Leonickson/Qwen3-Next-80B-A3B-qpack) | 42 GB | 1.3 GB | 2 GB | 3.6 GiB | 50 tok/s | 10.7 tok/s |
 | | | | 8 GB (default) | 9.6 GiB | 48 tok/s | 10.5 tok/s |
+| [Qwen4-35B-A3B, 4-bit](https://huggingface.co/Leonickson/Qwen4-35B-A3B-qpack) (M5 Pro) | 29 GB | 1.6 GB | 2 GB | 3.9 GiB | 79 tok/s | 19 tok/s |
+| | | | 8 GB (default) | 9.9 GiB | 68 tok/s | 19 tok/s |
+
+Qwen4's 11.5 GB n-gram embedding table stays on the SSD like the experts,
+since each token reads only 16 rows of it. With a 0.25 GB cache and every
+expert miss read from the SSD, Qwen4 runs in 1.9 GiB at about 10 tok/s. It
+needs a build from source for now; `swiftlet chat` and the server run it with
+reasoning off.
 
 The dense core (attention, DeltaNet, routers, shared experts, embeddings) is
 loaded once; the routed experts stay on the SSD and pass through the expert
@@ -56,22 +65,8 @@ file-backed (`-lm mmap --repack 0`) and fitted to the GPU automatically; warm
 requests, mean of three runs. Swiftlet's outputs are token-for-token identical
 with the expert cache on or off.
 
-New: [Qwen4-35B-A3B, 4-bit](https://huggingface.co/Leonickson/Qwen4-35B-A3B-qpack)
-(29 GB on disk; build from source for now). Its 11.5 GB n-gram embedding table
-stays on the SSD like the experts, since each token reads only 16 rows of it,
-so the dense core in RAM is 1.6 GB. On a 48 GB M5 Pro MacBook Pro, same test:
-
-| Expert cache | Peak RAM | Prompt (prefill) | Decode |
-|---|---|---|---|
-| 2 GB | 3.9 GiB | 79 tok/s | 19 tok/s |
-| 8 GB (default) | 9.9 GiB | 68 tok/s | 19 tok/s |
-
-With a 0.25 GB cache and every expert miss read from the SSD, it runs in
-1.9 GiB at about 10 tok/s. `swiftlet chat` and the server run it with
-reasoning off.
-
 Community datapoint, by @MotherOfClamperl: a MacBook Air M1 (7-core GPU,
-16 GB) runs it with a 2 GB cache in 3.7 GiB with no swap, at about 15 tok/s
+16 GB) runs Qwen4-35B with a 2 GB cache in 3.7 GiB with no swap, at about 15 tok/s
 prefill and 2.5 tok/s decode on prompts up to about 2,000 tokens. Longer
 prompts prefill at a similar rate: 8,674 tokens took 6.7 minutes (21 tok/s) on
 an M1 Mac mini (8-core GPU, 16 GB) with the same cache.
