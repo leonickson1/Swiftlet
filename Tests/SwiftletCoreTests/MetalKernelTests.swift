@@ -164,11 +164,11 @@ import Testing
     }
 
     static func plainLinear(
-        _ engine: MetalEngine, dtype: UInt32, outDim O: Int = 48, inDim I: Int = 128
+        _ engine: MetalEngine, dtype: UInt32, pad: Int = 0, outDim O: Int = 48, inDim I: Int = 128
     ) -> MetalShardStore.GPULinear {
         var rng = Rand(UInt64(900 + dtype))
         let rows = (0..<O * I).map { _ in rng.float() }
-        var blob = Data()
+        var blob = Data(repeating: 0, count: pad)
         switch dtype {
         case 0: rows.withUnsafeBytes { blob.append(contentsOf: $0) }
         case 1:
@@ -181,7 +181,7 @@ import Testing
         let buf = engine.makeBuffer(blob)
         return MetalShardStore.GPULinear(
             wBuffer: buf, sBuffer: buf, bBuffer: buf, outDim: O, inDim: I,
-            isQuantized: false, plainDtype: dtype
+            isQuantized: false, wOff: pad, plainDtype: dtype
         )
     }
 
@@ -250,9 +250,12 @@ import Testing
 
     /// Both tile shapes (rows x tokens per simdgroup) match per-token
     /// dispatches bitwise, including tail rows (45 is no multiple of either)
-    /// and tail tokens, for every scale dtype and both bit widths.
+    /// and tail tokens, for every scale dtype and both bit widths. The
+    /// subject is the tiles, so the block switch is pinned off here and the
+    /// test holds under SWIFTLET_GEMV_BLOCKS=1 too.
     @Test func gemvTilesMatchPerTokenBitwise() throws {
         let engine = try MetalEngine()
+        engine.gemvBlocks = false
         for bits in [4, 8] {
             for scalesType: UInt32 in [0, 1, 2] {
                 let lin = Self.quantizedLinear(
@@ -272,11 +275,181 @@ import Testing
         engine.gemvTileOverride = nil
     }
 
+    /// The block kernels (8x8 SIMD-group matrices) against per-token
+    /// dispatches. They add in another order, so the results agree to float
+    /// rounding instead of bit for bit: an RMS error of 1e-6 of the output's
+    /// RMS. Shapes cover tail outputs (45, 260), inputs of one step and of
+    /// half a group, tail tokens, more than one block of tokens, every scale
+    /// and plain dtype, and both widths. Nothing outside the slots' own rows
+    /// may be written.
+    @Test func gemvBlocksMatchPerTokenToRounding() throws {
+        let engine = try MetalEngine()
+        engine.gemvBlocks = true
+        engine.gemvBlockMinSlots = 2
+        var cases: [(String, MetalShardStore.GPULinear)] = []
+        for bits in [4, 8] {
+            for scalesType: UInt32 in [0, 1, 2] {
+                cases.append(("q\(bits) s\(scalesType) 256->45", Self.quantizedLinear(
+                    engine, bits: bits, pad: 0, outDim: 45, inDim: 256, group: 64, scalesType: scalesType)))
+            }
+            cases.append(("q\(bits) 32->64", Self.quantizedLinear(engine, bits: bits, pad: 0, outDim: 64, inDim: 32)))
+            cases.append(("q\(bits) 1024->260", Self.quantizedLinear(
+                engine, bits: bits, pad: 0, outDim: 260, inDim: 1024, group: 64, scalesType: 2)))
+        }
+        for dtype: UInt32 in [0, 1, 2] {
+            cases.append(("plain \(dtype) 128->70", Self.plainLinear(engine, dtype: dtype, outDim: 70, inDim: 128)))
+        }
+        for (label, lin) in cases {
+            for tokens in [2, 7, 8, 19, 32, 45] {
+                let (O, I) = (lin.outDim, lin.inDim)
+                var rng = Rand(UInt64(tokens * 31 + O))
+                let x = engine.makeBuffer((0..<tokens * (I + 7)).map { _ in rng.float() })
+                // Slots out of order, as an expert's tokens may be.
+                let step = tokens % 7 == 0 ? 5 : 7
+                let slots = (0..<tokens).map { t in
+                    (xOff: ((t * step + 3) % tokens) * (I + 7), yOff: t * (O + 5) + 3)
+                }
+                func run(_ encode: (MTLComputeCommandEncoder, MTLBuffer) throws -> Void) throws -> [Float] {
+                    let y = engine.makeBuffer([Float](repeating: -77, count: tokens * (O + 5) + 3))
+                    let cb = engine.queue.makeCommandBuffer()!
+                    let enc = cb.makeComputeCommandEncoder()!
+                    do { try encode(enc, y) } catch { enc.endEncoding(); throw error }
+                    enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                    #expect(cb.status == .completed)
+                    return Array(UnsafeBufferPointer(
+                        start: y.contents().bindMemory(to: Float.self, capacity: tokens * (O + 5) + 3),
+                        count: tokens * (O + 5) + 3))
+                }
+                let expected = try run { enc, y in
+                    for s in slots { try engine.encodeGemv(enc, lin, x: x, xOff: s.xOff, y: y, yOff: s.yOff) }
+                }
+                var names: [String] = []
+                engine.gemvBatchKernelObserver = { names.append($0) }
+                let blocks = try run { enc, y in try engine.encodeGemvBatch(enc, lin, x: x, y: y, slots: slots) }
+                engine.gemvBatchKernelObserver = nil
+                #expect(names.count == 1 && names[0].hasPrefix("gemm_block"), "\(label) n=\(tokens): ran \(names)")
+                var err = 0.0, ref = 0.0, strays = 0
+                for i in expected.indices {
+                    if expected[i] == -77 { strays += blocks[i] == -77 ? 0 : 1; continue }
+                    err += pow(Double(blocks[i]) - Double(expected[i]), 2); ref += pow(Double(expected[i]), 2)
+                }
+                #expect(strays == 0, "\(label) n=\(tokens): wrote outside its rows")
+                let rel = (err / ref).squareRoot()
+                #expect(rel < 1e-6, "\(label) n=\(tokens): relative RMS error \(rel)")
+            }
+        }
+    }
+
+    /// Shapes the block kernels do not take keep the kernels they had, and
+    /// with the switch off nothing changes.
+    @Test func gemvBlocksLeaveOtherShapesAlone() throws {
+        let engine = try MetalEngine()
+        let fromEnvironment = ProcessInfo.processInfo.environment["SWIFTLET_GEMV_BLOCKS"] == "1"
+        #expect(engine.gemvBlocks == fromEnvironment, "the block kernels are opt-in")
+        var names: [String] = []
+        engine.gemvBatchKernelObserver = { names.append($0) }
+        defer { engine.gemvBatchKernelObserver = nil }
+        func kernel(_ lin: MetalShardStore.GPULinear, blocks: Bool) throws -> String {
+            engine.gemvBlocks = blocks
+            names = []
+            let x = engine.makeBuffer([Float](repeating: 1, count: 8 * lin.inDim))
+            let y = engine.makeBuffer([Float](repeating: 0, count: 8 * lin.outDim))
+            let cb = engine.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            defer { enc.endEncoding(); cb.commit(); cb.waitUntilCompleted() }
+            try engine.encodeGemvBatch(enc, lin, x: x, y: y, slots: (0..<8).map { ($0 * lin.inDim, $0 * lin.outDim) })
+            return names.joined(separator: ",")
+        }
+        let wide = Self.quantizedLinear(engine, bits: 4, pad: 0, outDim: 64, inDim: 256)
+        #expect(try kernel(wide, blocks: false).hasPrefix("gemv_affine_fast_tile"))
+        #expect(try kernel(wide, blocks: true).hasPrefix("gemm_block"))
+        engine.gemvBlockMinSlots = 9
+        #expect(try kernel(wide, blocks: true).hasPrefix("gemv_affine_fast_tile"), "8 slots, under the minimum")
+        engine.gemvBlockMinSlots = 5
+        let unaligned = Self.quantizedLinear(engine, bits: 4, pad: 2, outDim: 64, inDim: 256)
+        #expect(try kernel(unaligned, blocks: true) == "gemv_affine_batch")
+        // A raw checkpoint's tensors can start at an odd file offset.
+        let oddOffset = Self.plainLinear(engine, dtype: 0, pad: 1, outDim: 64, inDim: 256)
+        #expect(try kernel(oddOffset, blocks: true) == "gemv_plain_batch")
+        let oddInputs = Self.plainLinear(engine, dtype: 0, outDim: 64, inDim: 100)
+        #expect(try kernel(oddInputs, blocks: true) == "gemv_plain_batch")
+        let smallGroups = Self.quantizedLinear(engine, bits: 4, pad: 0, outDim: 64, inDim: 256, group: 16)
+        #expect(try kernel(smallGroups, blocks: true).hasPrefix("gemv_affine_fast_tile"))
+        // A GPU without simdgroup matrices (A12, A13): the switch stays on,
+        // every dispatch keeps the kernels it had.
+        engine.simdgroupMatrixSupported = false
+        #expect(try kernel(wide, blocks: true).hasPrefix("gemv_affine_fast_tile"),
+                "no simdgroup matrices: the tiles stay")
+        engine.simdgroupMatrixSupported = true
+    }
+
+    /// The shaders compile at runtime as one source, so the block kernels
+    /// must not cost a GPU without simdgroup matrices (A12 and A13, which
+    /// iOS 17 still serves) the kernels it has today. Without the macro the
+    /// engine defines on supporting devices, the source still compiles and
+    /// only the three gemm_block_* functions are gone.
+    @Test func kernelSourceCompilesWithoutSimdgroupMatrices() throws {
+        let engine = try MetalEngine()
+        let bare = try engine.device.makeLibrary(
+            source: MetalEngine.kernelSource(), options: MTLCompileOptions())
+        let missing = Set(engine.library.functionNames).subtracting(bare.functionNames)
+        #expect(missing == ["gemm_block_q4", "gemm_block_q8", "gemm_block_plain"])
+        #expect(bare.makeFunction(name: "gemv_affine_batch") != nil)
+    }
+
+    /// Upstream's question on #82: a token's product must not depend on how
+    /// the prompt was split — on which tokens share its dispatch, where in a
+    /// tile it sits, or how long the slot table is. The same token vector,
+    /// among different companions at different positions in tables of 2 to
+    /// 45 slots, produces the bitwise-same output row every time. (Which
+    /// KERNEL takes a dispatch still depends on the slot count: under
+    /// gemvBlockMinSlots the exact kernels run, so with the switch on a
+    /// split can move a dispatch between the two roundings.)
+    @Test func gemvBlockRowIndependentOfCompanionsAndPosition() throws {
+        let engine = try MetalEngine()
+        engine.gemvBlocks = true
+        engine.gemvBlockMinSlots = 2
+        let lin = Self.quantizedLinear(engine, bits: 4, pad: 0, outDim: 64, inDim: 256)
+        let (O, I) = (lin.outDim, lin.inDim)
+        var vrng = Rand(7)
+        let v = (0..<I).map { _ in vrng.float() }
+        var names: [String] = []
+        engine.gemvBatchKernelObserver = { names.append($0) }
+        defer { engine.gemvBatchKernelObserver = nil }
+        var reference: [UInt32]?
+        for (run, spec) in [(2, 0), (2, 1), (7, 3), (8, 7), (19, 8), (32, 31), (45, 33)].enumerated() {
+            let (slots, at) = spec
+            var rng = Rand(UInt64(1000 + run * 37))
+            var xs = (0..<slots * I).map { _ in rng.float() }
+            for i in 0..<I { xs[at * I + i] = v[i] }
+            let x = engine.makeBuffer(xs)
+            let y = engine.makeBuffer([Float](repeating: 0, count: slots * O))
+            names = []
+            let cb = engine.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            try engine.encodeGemvBatch(enc, lin, x: x, y: y, slots: (0..<slots).map { ($0 * I, $0 * O) })
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            #expect(cb.status == .completed)
+            #expect(names == ["gemm_block_q4"], "n=\(slots): ran \(names)")
+            let all = UnsafeBufferPointer(
+                start: y.contents().bindMemory(to: Float.self, capacity: slots * O), count: slots * O)
+            let row = all[at * O..<(at + 1) * O].map(\.bitPattern)
+            if let reference {
+                #expect(row == reference, "n=\(slots) at=\(at): the token's row moved")
+            } else {
+                reference = row
+            }
+        }
+    }
+
     /// A single slot delegates to the unbatched encode (one dispatch, same
     /// bytes as the decode schedule); a table past the setBytes ceiling
     /// splits into ceil(n / 512) dispatches, still bitwise.
     @Test func gemvBatchRespectsTableLimits() throws {
         let engine = try MetalEngine()
+        // The subject is the exact batch path's table splitting (bitwise),
+        // so the block switch is pinned off here.
+        engine.gemvBlocks = false
         let lin = Self.quantizedLinear(engine, bits: 4, pad: 0, outDim: 8, inDim: 32)
         try Self.expectBatchMatches(engine, lin, label: "single slot", tokens: 1)
         try Self.expectBatchMatches(
