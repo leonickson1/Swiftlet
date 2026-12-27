@@ -449,6 +449,12 @@ import Testing
         let tokens = [1, 5, 9, 42, 7, 99]
         let sequentialGPU = try QwenMetalModel(modelDir: out, cacheBudgetGB: 0.05)
         let layerMajorGPU = try QwenMetalModel(modelDir: out, cacheBudgetGB: 0.05)
+        // The subject is the exact path's equivalence, so the block switch
+        // is pinned off and the test holds under SWIFTLET_GEMV_BLOCKS=1 too
+        // (concurrent dispatch stays as the environment set it: overlap
+        // alone must not move a bit).
+        sequentialGPU.engine.gemvBlocks = false
+        layerMajorGPU.engine.gemvBlocks = false
         #expect(sequentialGPU.expertCache != nil, "qpack mode not engaged")
         #expect(layerMajorGPU.expertCache != nil, "qpack mode not engaged")
 
@@ -620,5 +626,71 @@ import Testing
         }
         let after = try model.step(tokens, state: QwenCPUModel.DecodeState())
         #expect(after.map(\.bitPattern) == expected.map(\.bitPattern), "a cancelled sweep changed the next prompt")
+    }
+
+    // MARK: - Block kernels
+
+    /// With the block kernels and overlapping dispatches on, prefill matches
+    /// the token-major schedule to float rounding on every tiny model: the
+    /// same greedy token, logits within the CPU comparison's tolerance, over
+    /// chunks, sweeps and Qwen4's sparse queries. From .qpack containers, as
+    /// the raw fixtures' weights sit at odd file offsets.
+    @Test(arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"])
+    func blockKernelsMatchTokenMajorToRounding(modelName: String) throws {
+        let dir = try BatchedGemvTests.repacked(modelName)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tokens = try SafetensorsFile(
+            url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors")).ints("input_ids")
+        let reference = try QwenMetalModel(modelDir: dir, cacheBudgetGB: 0.05)
+        reference.prefillMode = .tokenMajor
+        let expected = try reference.step(tokens, state: QwenCPUModel.DecodeState())
+
+        let model = try QwenMetalModel(modelDir: dir, cacheBudgetGB: 0.05)
+        model.engine.gemvBlocks = true
+        model.engine.gemvBlockMinSlots = 2
+        model.engine.concurrentDispatch = true
+        var kernels = Set<String>()
+        model.engine.gemvBatchKernelObserver = { kernels.insert($0) }
+        for (chunk, sweep) in [(64, 64), (16, 16), (16, 64)] {
+            model.prefillMode = .layerMajor(chunkTokens: chunk)
+            model.prefillSweepOverride = sweep
+            let logits = try model.step(tokens, state: QwenCPUModel.DecodeState())
+            let finite = logits.allSatisfy { $0.isFinite }
+            #expect(finite, "\(modelName) chunk=\(chunk) sweep=\(sweep): not finite")
+            let diff = MetalModelTests.maxAbsDiff(logits, expected)
+            #expect(diff < 2e-3, "\(modelName) chunk=\(chunk) sweep=\(sweep): maxAbsDiff \(diff)")
+            #expect(Self.argmax(logits) == Self.argmax(expected))
+        }
+        #expect(kernels.contains { $0.hasPrefix("gemm_block") }, "ran \(kernels)")
+    }
+
+    /// With the block kernels on, splits of the same prompt agree with each
+    /// other the way each split agrees with the reference: the same greedy
+    /// token, logits within the comparison tolerance. Bitwise equality
+    /// across splits is not promised at the model level — the block kernels
+    /// take a dispatch only from gemvBlockMinSlots tokens, so a split can
+    /// run an expert's few tokens on the exact kernels instead — but each
+    /// token's own sums do not depend on its company or position
+    /// (MetalKernelTests.gemvBlockRowIndependentOfCompanionsAndPosition).
+    @Test(arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"])
+    func blockKernelSplitsAgree(modelName: String) throws {
+        let dir = try BatchedGemvTests.repacked(modelName)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tokens = try SafetensorsFile(
+            url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors")).ints("input_ids")
+        var logits: [[Float]] = []
+        for chunk in [8, 24, 64] {
+            let model = try QwenMetalModel(modelDir: dir, cacheBudgetGB: 0.05)
+            model.engine.gemvBlocks = true
+            model.engine.gemvBlockMinSlots = 2
+            model.engine.concurrentDispatch = true
+            model.prefillMode = .layerMajor(chunkTokens: chunk)
+            logits.append(try model.step(tokens, state: QwenCPUModel.DecodeState()))
+        }
+        for (i, other) in logits.enumerated().dropFirst() {
+            #expect(Self.argmax(other) == Self.argmax(logits[0]), "\(modelName): splits disagree greedily")
+            let diff = MetalModelTests.maxAbsDiff(other, logits[0])
+            #expect(diff < 4e-3, "\(modelName) split \(i): maxAbsDiff \(diff) across splits")
+        }
     }
 }

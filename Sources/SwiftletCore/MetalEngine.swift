@@ -19,21 +19,37 @@ public final class MetalEngine {
     static let fastGemvEnabled =
         ProcessInfo.processInfo.environment["SWIFTLET_NO_FAST_GEMV"] != "1"
 
+    /// simdgroup matrices exist from the Apple7 GPU family on (A14/M1).
+    /// Where they don't (A12 and A13, which iOS 17 still serves, and Intel
+    /// Macs), the library compiles without the gemm_block_* kernels and
+    /// `gemvBlockKernel` answers nil, so SWIFTLET_GEMV_BLOCKS=1 leaves every
+    /// dispatch on the kernels it had. Tests force this false to walk the
+    /// fallback on a supported GPU.
+    var simdgroupMatrixSupported: Bool
+
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue()
         else { throw Error.noDevice }
         self.device = device
         self.queue = queue
-        // Runtime-compiled from bundled source (TurboFieldfare's pattern):
-        // plain `swift build` doesn't produce a metallib, and this keeps
-        // shader edits a rebuild away with no Xcode step. Shipped as .txt so
-        // xcodebuild (iOS) doesn't require the Metal build toolchain.
+        simdgroupMatrixSupported = device.supportsFamily(.apple7)
+        let options = MTLCompileOptions()
+        if simdgroupMatrixSupported {
+            options.preprocessorMacros = ["SWIFTLET_SIMDGROUP_MM": NSNumber(value: 1)]
+        }
+        library = try device.makeLibrary(source: Self.kernelSource(), options: options)
+    }
+
+    /// The bundled shader source, compiled at runtime (TurboFieldfare's
+    /// pattern): plain `swift build` doesn't produce a metallib, and this
+    /// keeps shader edits a rebuild away with no Xcode step. Shipped as .txt
+    /// so xcodebuild (iOS) doesn't require the Metal build toolchain.
+    static func kernelSource() throws -> String {
         guard let url = Bundle.module.url(forResource: "Kernels.metal", withExtension: "txt") else {
             throw Error.kernelMissing("Kernels.metal.txt resource")
         }
-        let source = try String(contentsOf: url, encoding: .utf8)
-        library = try device.makeLibrary(source: source, options: nil)
+        return try String(contentsOf: url, encoding: .utf8)
     }
 
     func pipeline(_ name: String) throws -> MTLComputePipelineState {
@@ -313,6 +329,60 @@ public final class MetalEngine {
     /// instantiated shape). nil picks by input width.
     var gemvTileOverride: (rows: Int, tokens: Int)?
 
+    /// A/B switch: SWIFTLET_GEMV_BLOCKS=1 runs token-batched GEMVs on 8x8
+    /// SIMD-group matrices (gemm_block_*). They add in another order than
+    /// the single-token kernels, so prefill then matches decode to float
+    /// rounding, not bit for bit. Off by default for that reason. Rounding
+    /// can settle a tie between two experts the other way, and a token after
+    /// it can then differ (Qwen4-35B, layer 5: 8th and 9th expert 5e-7 apart).
+    static let gemvBlocksEnabled =
+        ProcessInfo.processInfo.environment["SWIFTLET_GEMV_BLOCKS"] == "1"
+
+    /// Per-engine copy of the switch (tests and benchmarks flip it).
+    var gemvBlocks = MetalEngine.gemvBlocksEnabled
+
+    /// Shorter slot tables stay on the tiles: a block takes eight tokens at
+    /// a time, and on an M1 the two are level at four (2048 -> 512).
+    var gemvBlockMinSlots = 5
+
+    /// Lets independent dispatches of a buffer overlap; every dependent pair
+    /// has a barrier between them either way. The block kernels need it: an
+    /// expert's product is 8 threadgroups, which alone leave most of the GPU
+    /// idle (2048 -> 512 on 19 tokens, M1: 160 GMAC/s in turn, 450 together).
+    /// The tiles gain about 3%. SWIFTLET_CONCURRENT_DISPATCH=1 sets it alone;
+    /// a GPU without simdgroup matrices gets it only from that, as the block
+    /// switch falls back there.
+    static let concurrentDispatchRequested =
+        ProcessInfo.processInfo.environment["SWIFTLET_CONCURRENT_DISPATCH"] == "1"
+    lazy var concurrentDispatch = Self.concurrentDispatchRequested
+        || (Self.gemvBlocksEnabled && simdgroupMatrixSupported)
+
+    /// Reports the kernel each batched GEMV dispatch runs.
+    var gemvBatchKernelObserver: ((String) -> Void)?
+
+    /// Outputs and tokens one gemm_block threadgroup covers.
+    static let gemvBlockOutputs = 64, gemvBlockTokens = 32
+
+    /// The block kernel for a linear, or nil where it does not apply: every
+    /// step takes 32 inputs, which must share one scale, and weights and
+    /// scales are read as words and half-words, which a raw checkpoint's
+    /// file offsets need not be aligned for.
+    func gemvBlockKernel(_ lin: MetalShardStore.GPULinear, wOff: Int, slots: Int) -> String? {
+        guard gemvBlocks, simdgroupMatrixSupported,
+              slots >= gemvBlockMinSlots, lin.inDim % 32 == 0 else { return nil }
+        if !lin.isQuantized { return wOff % 2 == 0 ? "gemm_block_plain" : nil }
+        guard Self.fastGemvEnabled, wOff % 4 == 0, lin.sOff % 2 == 0, lin.bOff % 2 == 0,
+              lin.groupSize % 32 == 0 else { return nil }
+        return lin.bits == 4 ? "gemm_block_q4" : lin.bits == 8 ? "gemm_block_q8" : nil
+    }
+
+    private func dispatchGemvBlocks(_ enc: MTLComputeCommandEncoder, outDim: Int, tokens n: Int) {
+        let o = Self.gemvBlockOutputs, t = Self.gemvBlockTokens
+        dispatchThreads(
+            enc, threads: MTLSize(width: 128 * ((outDim + o - 1) / o), height: (n + t - 1) / t, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+    }
+
     /// Rows x tokens per simdgroup for the tiled kernels. Measured on the
     /// 35B's shapes (M5 Pro): 8 x 2 is fastest when every lane owns a group
     /// (2.5-5x the one-row kernel); inputs too narrow to fill the simdgroup
@@ -372,7 +442,10 @@ public final class MetalEngine {
                     (lin.bits == 4 ? "gemv_affine_fast_tile" : "gemv_affine_fast8_tile")
                         + "_r\($0.rows)t\($0.tokens)"
                 }
-                enc.setComputePipelineState(try pipeline(name ?? fastName ?? "gemv_affine_batch"))
+                let block = gemvBlockKernel(lin, wOff: lin.wOff + wExtra, slots: n)
+                let kernel = block ?? name ?? fastName ?? "gemv_affine_batch"
+                gemvBatchKernelObserver?(kernel)
+                enc.setComputePipelineState(try pipeline(kernel))
                 var p = GemvParams(
                     wOff: UInt64(lin.wOff + wExtra), sOff: UInt64(lin.sOff + sExtra),
                     bOff: UInt64(lin.bOff + bExtra),
@@ -387,7 +460,11 @@ public final class MetalEngine {
                 enc.setBuffer(y, offset: 0, index: 4)
                 enc.setBytes(&p, length: MemoryLayout<GemvParams>.stride, index: 5)
                 table.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 6) }
-                if let tile {
+                if block != nil {
+                    var count = UInt32(n)
+                    enc.setBytes(&count, length: 4, index: 7)
+                    dispatchGemvBlocks(enc, outDim: outDim, tokens: n)
+                } else if let tile {
                     var count = UInt32(n)
                     enc.setBytes(&count, length: 4, index: 7)
                     dispatchThreads(
@@ -409,7 +486,9 @@ public final class MetalEngine {
                     )
                 }
             } else {
-                enc.setComputePipelineState(try pipeline("gemv_plain_batch"))
+                let block = gemvBlockKernel(lin, wOff: lin.wOff + wExtra, slots: n)
+                gemvBatchKernelObserver?(block ?? "gemv_plain_batch")
+                enc.setComputePipelineState(try pipeline(block ?? "gemv_plain_batch"))
                 var p = GemvPlainParams(
                     wOff: UInt64(lin.wOff + wExtra),
                     outDim: UInt32(outDim), inDim: UInt32(lin.inDim),
@@ -420,10 +499,16 @@ public final class MetalEngine {
                 enc.setBuffer(y, offset: 0, index: 2)
                 enc.setBytes(&p, length: MemoryLayout<GemvPlainParams>.stride, index: 3)
                 table.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 4) }
-                dispatchThreads(
-                    enc, threads: MTLSize(width: outDim, height: n, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: min(64, outDim), height: 1, depth: 1)
-                )
+                if block != nil {
+                    var count = UInt32(n)
+                    enc.setBytes(&count, length: 4, index: 5)
+                    dispatchGemvBlocks(enc, outDim: outDim, tokens: n)
+                } else {
+                    dispatchThreads(
+                        enc, threads: MTLSize(width: outDim, height: n, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: min(64, outDim), height: 1, depth: 1)
+                    )
+                }
             }
             start = end
         }

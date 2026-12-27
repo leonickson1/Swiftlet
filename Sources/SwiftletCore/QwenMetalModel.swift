@@ -879,7 +879,8 @@ public final class QwenMetalModel {
     private func beginStepCommandBuffer() -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
         let setupStart = ProcessInfo.processInfo.systemUptime
         let cb = engine.queue.makeCommandBuffer()!
-        let enc = cb.makeComputeCommandEncoder()!
+        let enc = cb.makeComputeCommandEncoder(
+            dispatchType: engine.concurrentDispatch ? .concurrent : .serial)!
         if let counters = activeStepCounters {
             counters.gapCommandBufferSetupSeconds +=
                 max(0, ProcessInfo.processInfo.systemUptime - setupStart)

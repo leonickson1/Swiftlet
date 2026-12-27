@@ -19,6 +19,10 @@ Swiftlet builds on the work of several open-source projects.
   `qwen3_next` model implementation is the correctness oracle for this
   project; the gated-delta Metal kernel is a port of mlx-lm's
   `gated_delta.py` kernel. Vendored reference copies live in `references/`.
+- **mlx** (MIT), Copyright © 2023 Apple Inc.,
+  https://github.com/ml-explore/mlx: the block kernels (`gemm_block_*`)
+  follow its `affine_qmm_t`: weights unpacked into threadgroup memory and
+  accumulated as 8x8 SIMD-group matrix products.
 - **llama.cpp** (MIT), https://github.com/ggml-org/llama.cpp: secondary
   reference for the Qwen3-Next graph.
 

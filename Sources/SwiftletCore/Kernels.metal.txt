@@ -762,6 +762,201 @@ GEMV_TILE(gemv_affine_fast_tile, 8, 2)
 GEMV_TILE(gemv_affine_fast8_tile, 4, 2)
 GEMV_TILE(gemv_affine_fast8_tile, 8, 2)
 
+// ===== Prefill blocks: the token-batched GEMV on 8x8 SIMD-group matrices. =====
+// One threadgroup of GEMM_SG simdgroups computes 64 output rows for up to 32
+// token slots. Inputs go by in steps of 32: the threadgroup stages the slots'
+// inputs (their rows lie anywhere in x) in threadgroup memory, every
+// simdgroup unpacks the weights of its own 16 outputs there, and multiplies
+// them as 8x8 blocks into accumulators it keeps in registers. A simdgroup
+// covers all of the tokens, so a short table (an expert's few tokens) skips
+// whole blocks of eight instead of computing padding. Unpacking weights into
+// threadgroup memory and accumulating 8x8 blocks follows mlx's affine_qmm_t
+// (MIT, Apple Inc.).
+//
+// The sums run in another order than the single-token kernels': the results
+// agree with theirs to float rounding, not bit for bit.
+//
+// simdgroup matrices need the Apple7 GPU family (A14/M1); iOS 17 still
+// serves A12 and A13. The engine defines SWIFTLET_SIMDGROUP_MM only where
+// the device supports them, so this section drops out of the source there
+// and the one runtime-compiled library keeps every other kernel.
+#if defined(SWIFTLET_SIMDGROUP_MM)
+#define GEMM_SG 4
+#define GEMM_OUT 16     // output rows per simdgroup
+#define GEMM_TOK 32     // token slots per threadgroup
+#define GEMM_STEP 32    // inputs per step
+#define GEMM_UNROLL _Pragma("clang loop unroll(full)")
+
+// Loaders: `lane` of a simdgroup writes its 16 of the weights for outputs
+// out0..out0 + 15 and inputs k..k + 31, zeros past the last output. They land
+// as [input][output], the way the product reads them.
+// What does not change from step to step is worked out once, in `start`.
+inline float scale_at(device const uchar *p, uint t) {
+    if (t == 2) return as_type<float>(uint(*(device const ushort *)p) << 16);
+    if (t == 1) return float(*(device const half *)p);
+    return as_type<float>(uint(((device const ushort *)p)[0]) | (uint(((device const ushort *)p)[1]) << 16));
+}
+
+template <uint BITS>
+struct GemmQuantized {
+    device const uchar *w, *scales, *biases;
+    constant GemvParams &p;
+    device const uint *src;
+    device const uchar *s0, *b0;
+    uint size;
+    bool live;
+    void start(uint out0, uint lane) thread {
+        const uint out = out0 + lane / 2;
+        live = out < p.outDim;
+        if (!live) return;
+        size = p.scalesType == 0 ? 4 : 2;
+        const ulong g0 = ulong(out) * (p.inDim / p.groupSize) * size;
+        s0 = scales + p.sOff + g0;
+        b0 = biases + p.bOff + g0;
+        src = (device const uint *)(w + p.wOff + ulong(out) * (p.inDim * BITS / 8)) + (lane % 2) * (BITS / 2);
+    }
+    void load(threadgroup float *d, uint k) const thread {
+        if (!live) { for (uint j = 0; j < 16; ++j) d[j * GEMM_OUT] = 0; return; }
+        const uint g = (k / p.groupSize) * size;
+        const float s = scale_at(s0 + g, p.scalesType);
+        const float b = scale_at(b0 + g, p.scalesType);
+        device const uint *q = src + k * BITS / 32;
+        const uint perWord = 32 / BITS;
+        GEMM_UNROLL for (uint i = 0; i < 16 / perWord; ++i) {
+            const uint word = q[i];
+            GEMM_UNROLL for (uint j = 0; j < perWord; ++j)
+                d[(i * perWord + j) * GEMM_OUT] = s * float((word >> (BITS * j)) & ((1u << BITS) - 1)) + b;
+        }
+    }
+};
+
+struct GemmPlain {
+    device const uchar *w;
+    constant GemvPlainParams &p;
+    device const uchar *src;
+    uint size;
+    bool live;
+    void start(uint out0, uint lane) thread {
+        const uint out = out0 + lane / 2;
+        live = out < p.outDim;
+        size = p.dtype == 0 ? 4 : 2;
+        src = w + p.wOff + (ulong(live ? out : 0) * p.inDim + (lane % 2) * 16) * size;
+    }
+    // Same dtype codes as the scales': 0 = f32, 1 = f16, 2 = bf16.
+    void load(threadgroup float *d, uint k) const thread {
+        GEMM_UNROLL for (uint j = 0; j < 16; ++j) d[j * GEMM_OUT] = live ? scale_at(src + (k + j) * size, p.dtype) : 0.0f;
+    }
+};
+
+// BLOCKS (of eight tokens) is a compile-time count: indexed by a run-time one,
+// the accumulators would live in memory instead of registers.
+
+template <uint BLOCKS, typename Weights>
+inline void gemm_block_tokens(
+    device const float *x, Weights weights, device float *y, uint inDim, uint outDim,
+    constant uint2 *offs, uint slots, uint2 tg, uint sg, uint lane,
+    threadgroup float *tx, threadgroup float *tw)
+{
+    const uint firstOut = tg.x * GEMM_SG * GEMM_OUT;
+    const uint tok0 = tg.y * GEMM_TOK;
+    const uint toks = min(uint(GEMM_TOK), slots - tok0);
+    const uint thread_ = sg * 32 + lane;
+    // This lane stages 8 inputs of one token a step.
+    const uint tok = thread_ / 4, col = (thread_ % 4) * 8;
+    const bool live = tok < toks;
+    device const float *xr = x + (live ? offs[tok0 + tok].x : 0) + col;
+    threadgroup float *txr = tx + tok * GEMM_STEP + col;
+    threadgroup float *mine = tw + sg * GEMM_OUT * GEMM_STEP;
+    threadgroup float *twr = mine + (lane / 2) + (lane % 2) * 16 * GEMM_OUT;
+    weights.start(firstOut + sg * GEMM_OUT, lane);
+
+    simdgroup_float8x8 acc[BLOCKS][GEMM_OUT / 8];
+    GEMM_UNROLL for (uint t = 0; t < BLOCKS; ++t)
+        GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o) acc[t][o] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (!live) for (uint j = 0; j < 8; ++j) txr[j] = 0;
+
+    for (uint k = 0; k < inDim; k += GEMM_STEP) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) for (uint j = 0; j < 8; ++j) txr[j] = xr[k + j];
+        weights.load(twr, k);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GEMM_UNROLL for (uint kk = 0; kk < GEMM_STEP; kk += 8) {
+            simdgroup_float8x8 b[GEMM_OUT / 8];
+            GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o)
+                simdgroup_load(b[o], mine + kk * GEMM_OUT + o * 8, GEMM_OUT);
+            GEMM_UNROLL for (uint t = 0; t < BLOCKS; ++t) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, tx + t * 8 * GEMM_STEP + kk, GEMM_STEP);
+                GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o)
+                    simdgroup_multiply_accumulate(acc[t][o], a, b[o], acc[t][o]);
+            }
+        }
+    }
+
+    // [token][output] through the weights' space, then to the slots' rows.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint width = GEMM_SG * GEMM_OUT;
+    GEMM_UNROLL for (uint t = 0; t < BLOCKS; ++t)
+        GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o)
+            simdgroup_store(acc[t][o], tw + t * 8 * width + sg * GEMM_OUT + o * 8, width);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!live) return;
+    device float *yr = y + offs[tok0 + tok].y + firstOut;
+    for (uint o = col * 2; o < col * 2 + 16 && firstOut + o < outDim; ++o) yr[o] = tw[tok * width + o];
+}
+
+template <typename Weights>
+inline void gemm_block(
+    device const float *x, Weights weights, device float *y, uint inDim, uint outDim,
+    constant uint2 *offs, uint slots, uint2 tg, uint sg, uint lane,
+    threadgroup float *tx, threadgroup float *tw)
+{
+    switch ((min(uint(GEMM_TOK), slots - tg.y * GEMM_TOK) + 7) / 8) {
+        case 1: gemm_block_tokens<1>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+        case 2: gemm_block_tokens<2>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+        case 3: gemm_block_tokens<3>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+        default: gemm_block_tokens<4>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+    }
+}
+
+#define GEMM_Q_KERNEL(NAME, LOADER) \
+kernel void NAME( \
+    device const float *x       [[buffer(0)]], \
+    device const uchar *w       [[buffer(1)]], \
+    device const uchar *scales  [[buffer(2)]], \
+    device const uchar *biases  [[buffer(3)]], \
+    device float       *y       [[buffer(4)]], \
+    constant GemvParams &p      [[buffer(5)]], \
+    constant uint2     *offs    [[buffer(6)]], \
+    constant uint      &slots   [[buffer(7)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint sg   [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup float tx[GEMM_TOK * GEMM_STEP]; \
+    threadgroup float tw[GEMM_SG * GEMM_OUT * GEMM_STEP]; \
+    gemm_block(x, LOADER{w, scales, biases, p, nullptr, nullptr, nullptr, 0, false}, y, p.inDim, p.outDim, offs, slots, tg, sg, lane, tx, tw); \
+}
+GEMM_Q_KERNEL(gemm_block_q4, GemmQuantized<4>)
+GEMM_Q_KERNEL(gemm_block_q8, GemmQuantized<8>)
+
+kernel void gemm_block_plain(
+    device const float *x        [[buffer(0)]],
+    device const uchar *w        [[buffer(1)]],
+    device float       *y        [[buffer(2)]],
+    constant GemvPlainParams &p  [[buffer(3)]],
+    constant uint2     *offs     [[buffer(4)]],
+    constant uint      &slots    [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tx[GEMM_TOK * GEMM_STEP];
+    threadgroup float tw[GEMM_SG * GEMM_OUT * GEMM_STEP];
+    gemm_block(x, GemmPlain{w, p, nullptr, 0, false}, y, p.inDim, p.outDim, offs, slots, tg, sg, lane, tx, tw);
+}
+#endif // SWIFTLET_SIMDGROUP_MM
+
 // ===== S2 full attention: q prep, KV append, gated causal GQA softmax. =====
 // Replaces the fast path's CPU attention core. RoPE trig uses precise::
 // variants so angles match the CPU's libm within float rounding.
