@@ -86,6 +86,9 @@ more than the machine's RAM) in 6.9 GiB at about 4.8 tok/s, and runs the 4-bit
 parameters (about 3B for the 35B and 80B, about 17B for the 397B) far more than
 container size.
 
+More datapoints are welcome: post your device's numbers in the
+[benchmark thread](https://github.com/leonickson1/Swiftlet/discussions/85).
+
 The 35B also runs on an iPhone 17 in about 2.5 GB of RAM, at about 1 tok/s
 (measured before v0.1.0). [ANEMLL](https://www.anemll.com/) showed a 397B MoE
 streaming on an iPhone 17 Pro as a proof of concept in early 2026.
@@ -96,7 +99,21 @@ like large models but recall facts like small ones.
 
 ## Quick start: try it on a Mac
 
-Prebuilt binaries for Apple Silicon, no Xcode needed:
+Prebuilt binaries for Apple Silicon, no Xcode needed on macOS 26 or later. On
+macOS 14 or 15, the v0.1.0 binaries also need Xcode 26 installed, because they
+link a Swift library that macOS only ships from 26 on. With Homebrew:
+
+```bash
+brew install leonickson1/tap/swiftlet
+
+# Download the 35B container (18 GB), then chat:
+swiftlet-repack \
+  --from-url https://pub-c0cfece2dbc340dbb2cd9d94310a7d68.r2.dev/qwen3.6-35b-qpack \
+  --output ~/models/qwen3.6-35b.qpack
+swiftlet chat ~/models/qwen3.6-35b.qpack "What is the capital of Spain?"
+```
+
+Or without Homebrew:
 
 ```bash
 curl -L https://github.com/leonickson1/Swiftlet/releases/download/v0.1.0/swiftlet-v0.1.0-macos-arm64.tar.gz | tar xz

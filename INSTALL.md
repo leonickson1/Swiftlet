@@ -54,6 +54,14 @@ Downloading with `curl` avoids the macOS warning for unnotarized binaries. If
 you downloaded the archive in a browser, run `xattr -dr com.apple.quarantine .`
 inside the folder first.
 
+With Homebrew, `brew install leonickson1/tap/swiftlet` installs the same
+binaries and puts `swiftlet`, `swiftlet-repack` and `swiftlet-server` on your
+PATH, so in step 3 you can drop the `.build/release/` prefix.
+
+The v0.1.0 binaries run as is on macOS 26 or later. On macOS 14 or 15 they
+also need Xcode 26 in `/Applications`, because they link
+`libswiftCompatibilitySpan.dylib`, which macOS only ships from 26 on.
+
 ---
 
 ## 1. Install the Swift toolchain
