@@ -9,6 +9,10 @@ import SwiftletCore
 // network straight into the container. Re-run to resume after interruption.
 
 let args = CommandLine.arguments
+if args.contains("--version") {
+    print("swiftlet-repack \(SwiftletVersion.string)")
+    exit(0)
+}
 func value(_ flag: String) -> String? {
     guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
     return args[i + 1]
