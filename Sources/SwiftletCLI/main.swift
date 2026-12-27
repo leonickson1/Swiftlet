@@ -231,7 +231,7 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
     if CommandLine.arguments.contains("--gpu") {
         // Metal runtime: weights stay quantized; experts stream via the
         // bounded cache (--cache-gb) when the model is a .qpack container.
-        let cacheGB = Double(flagValue(CommandLine.arguments, "--cache-gb") ?? "8") ?? 8
+        let cacheGB = numericFlag("--cache-gb", default: 8, in: cacheGBRange)
         let metal = try QwenMetalModel(modelDir: url, cacheBudgetGB: cacheGB)
         // S1b prefill schedule knob: --prefill-chunk N sets the layer-major
         // chunk size; 0 restores the legacy token-major schedule (A/B runs).
@@ -502,6 +502,18 @@ func flagValue(_ args: [String], _ name: String) -> String? {
     return args[i + 1]
 }
 
+/// Parses a numeric flag, or names the bad value on stderr and exits 2.
+func numericFlag<T: LosslessStringConvertible & Comparable>(
+    _ name: String, default defaultValue: T, in range: ClosedRange<T>
+) -> T {
+    do {
+        return try parseNumericFlag(CommandLine.arguments, name, default: defaultValue, in: range)
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+}
+
 let args = CommandLine.arguments
 switch args.count >= 2 ? args[1] : "help" {
 case "info" where args.count >= 3:
@@ -540,7 +552,7 @@ case "generate" where args.count >= 3 && flagValue(args, "--prompts-file") != ni
         try await runSuite(
             modelDir: args[2],
             promptsFile: flagValue(args, "--prompts-file")!,
-            defaultMaxNew: Int(flagValue(args, "--max-new") ?? "256") ?? 256,
+            defaultMaxNew: numericFlag("--max-new", default: 256, in: 1...Int.max),
             answersPath: flagValue(args, "--answers"),
             tracePath: flagValue(args, "--trace-steps"))
     } catch {
@@ -552,7 +564,7 @@ case "generate" where args.count >= 3:
         try await runGenerate(
             modelDir: args[2],
             prompt: flagValue(args, "--prompt") ?? "The fieldfare is a bird that",
-            maxNew: Int(flagValue(args, "--max-new") ?? "32") ?? 32,
+            maxNew: numericFlag("--max-new", default: 32, in: 1...Int.max),
             chat: args.contains("--chat"),
             rawIds: flagValue(args, "--ids").map { $0.split(separator: ",").compactMap { Int($0) } }
         )
@@ -574,8 +586,8 @@ case "chat" where args.count >= 3:
         try await runChat(
             modelDir: args[2],
             turns: turns.isEmpty ? ["What is the capital of Spain?"] : turns,
-            maxNew: Int(flagValue(args, "--max-new") ?? "256") ?? 256,
-            cacheGB: Double(flagValue(args, "--cache-gb") ?? "8") ?? 8,
+            maxNew: numericFlag("--max-new", default: 256, in: 1...Int.max),
+            cacheGB: numericFlag("--cache-gb", default: 8, in: cacheGBRange),
             greedy: args.contains("--greedy"),
             system: flagValue(args, "--system")
         )
