@@ -195,7 +195,9 @@ container (18 GB for the 35B, 34 GB for the 8-bit 35B, 42 GB for the 80B).
 
 ## How it works
 
-![One MoE layer of the 80B: the router keeps 10 of 512 experts; the dense core stays in memory and the selected experts come from the cache or the SSD](docs/images/moe-layer.svg)
+<p align="center">
+  <img src="docs/images/moe-layer.svg" alt="One MoE layer of the 80B: the router keeps 10 of 512 experts; the dense core stays in memory and the selected experts come from the cache or the SSD">
+</p>
 
 *One MoE layer of the 80B, with a real routing decision from a recorded run.
 The router keeps 10 of the layer's 512 experts: 8 were already in the expert
@@ -222,7 +224,9 @@ routes every token to 10 of 512 experts (80B) or 8 of 256 (35B). Swiftlet:
 - runs the whole forward pass on Metal with runtime-compiled shaders, so no
   Metal toolchain is needed at build time and the same code ships on iOS.
 
-![Where the 80B's bytes live, drawn to scale: the .qpack container on the SSD, the expert cache in the Mac's memory, and the full model that would not fit](docs/images/datapath.svg)
+<p align="center">
+  <img src="docs/images/datapath.svg" alt="Where the 80B's bytes live, drawn to scale: the .qpack container on the SSD, the expert cache in the Mac's memory, and the full model that would not fit">
+</p>
 
 *Where the 80B's bytes live, drawn to scale. Only the 1.26 GiB dense core
 stays resident. Recently used experts sit in a cache of the size you choose,
