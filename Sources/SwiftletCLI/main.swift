@@ -236,9 +236,9 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
         // S1b prefill schedule knob: --prefill-chunk N sets the layer-major
         // chunk size; 0 restores the legacy token-major schedule (A/B runs).
         // Default (flag absent) is the model's layer-major default.
-        if let chunkFlag = flagValue(CommandLine.arguments, "--prefill-chunk"),
-           let chunk = Int(chunkFlag) {
-            metal.prefillMode = chunk <= 0 ? .tokenMajor : .layerMajor(chunkTokens: chunk)
+        if CommandLine.arguments.contains("--prefill-chunk") {
+            let chunk = numericFlag("--prefill-chunk", default: 0, in: 0...Int.max)
+            metal.prefillMode = chunk == 0 ? .tokenMajor : .layerMajor(chunkTokens: chunk)
         }
         // --no-page-cache: expert misses read past the kernel's file cache, so
         // every miss is a device read (experiment control, CACHE_SUITE.md).
@@ -273,9 +273,7 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
                 exit(2)
             }
             metal.lookahead = mode
-            if let w = flagValue(CommandLine.arguments, "--lookahead-width"), let width = Int(w), width > 0 {
-                metal.lookaheadWidth = width
-            }
+            metal.lookaheadWidth = numericFlag("--lookahead-width", default: metal.lookaheadWidth, in: 1...Int.max)
             FileHandle.standardError.write(Data("router lookahead: \(mode.rawValue)\n".utf8))
         }
         // S3b follow-up: what the device's counters can actually sample, and
