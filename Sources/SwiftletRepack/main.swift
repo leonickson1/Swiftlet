@@ -59,6 +59,6 @@ do {
     }
     print(String(format: "done in %.1fs", -start.timeIntervalSinceNow))
 } catch {
-    print("install failed: \(error)")
+    FileHandle.standardError.write(Data("install failed: \(error)\n".utf8))
     exit(1)
 }
