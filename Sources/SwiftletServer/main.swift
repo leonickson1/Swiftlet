@@ -132,6 +132,10 @@ struct SeedField: Decodable {
 }
 
 let cliArgs = CommandLine.arguments
+if cliArgs.contains("--version") {
+    print("swiftlet-server \(SwiftletVersion.string)")
+    exit(0)
+}
 func flag(_ name: String) -> String? {
     guard let i = cliArgs.firstIndex(of: name), i + 1 < cliArgs.count else { return nil }
     return cliArgs[i + 1]
