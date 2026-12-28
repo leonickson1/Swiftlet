@@ -18,11 +18,18 @@ func value(_ flag: String) -> String? {
     return args[i + 1]
 }
 
+let usage = """
+    usage:
+      swiftlet-repack --source <mlx-checkpoint-dir> --output <dir>.qpack
+      swiftlet-repack --from-hf <org/repo> --output <dir>.qpack    (streaming, resumable)
+      swiftlet-repack --from-url <base-url> --output <dir>.qpack   (R2/CDN mirror, resumable)
+    """
+if args.contains("--help") || args.contains("-h") {
+    print(usage)
+    exit(0)
+}
 guard let output = value("--output") else {
-    print("usage:")
-    print("  swiftlet-repack --source <mlx-checkpoint-dir> --output <dir>.qpack")
-    print("  swiftlet-repack --from-hf <org/repo> --output <dir>.qpack    (streaming, resumable)")
-    print("  swiftlet-repack --from-url <base-url> --output <dir>.qpack   (R2/CDN mirror, resumable)")
+    FileHandle.standardError.write(Data("\(usage)\n".utf8))
     exit(2)
 }
 
@@ -47,7 +54,7 @@ do {
         )
         try repacker.repack()
     } else {
-        print("need --source, --from-hf, or --from-url")
+        FileHandle.standardError.write(Data("need --source, --from-hf, or --from-url\n\(usage)\n".utf8))
         exit(2)
     }
     print(String(format: "done in %.1fs", -start.timeIntervalSinceNow))

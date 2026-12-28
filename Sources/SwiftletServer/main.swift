@@ -140,8 +140,13 @@ func flag(_ name: String) -> String? {
     guard let i = cliArgs.firstIndex(of: name), i + 1 < cliArgs.count else { return nil }
     return cliArgs[i + 1]
 }
+let usage = "usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]"
+if cliArgs.contains("--help") || cliArgs.contains("-h") {
+    print(usage)
+    exit(0)
+}
 guard let modelPath = flag("--model") else {
-    print("usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]")
+    FileHandle.standardError.write(Data("\(usage)\n".utf8))
     exit(2)
 }
 let port = Int(flag("--port") ?? "8080") ?? 8080
