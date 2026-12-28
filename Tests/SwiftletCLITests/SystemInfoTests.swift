@@ -5,14 +5,15 @@ import Testing
 @Suite struct SystemInfoTests {
     @Test func reportUsesBenchmarkOrderAndBinaryUnits() {
         let info = SystemInfo(model: "Mac1,2", chip: "Example Chip", gpu: "Example GPU",
-                              ram: 16 << 30, os: "Example OS", freeDisk: 3 << 29)
+                              ram: 16 << 30, os: "Example OS", freeDisk: 3 << 29,
+                              version: "9.8.7")
         #expect(info.report == """
         Device and chip: Mac1,2, Example Chip
         GPU: Example GPU
         RAM: 16.00 GiB
         macOS / iOS version: Example OS
         Free disk: 1.50 GiB
-        Swiftlet version: unknown
+        Swiftlet version: 9.8.7
         """)
     }
 

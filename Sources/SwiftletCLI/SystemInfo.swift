@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Metal
+import SwiftletCore
 
 /// The machine details requested by the benchmark thread. No paths or host names.
 struct SystemInfo {
@@ -10,6 +11,7 @@ struct SystemInfo {
     let ram: UInt64
     let os: String
     let freeDisk: Int?
+    var version = SwiftletVersion.string
 
     var report: String {
         """
@@ -18,7 +20,7 @@ struct SystemInfo {
         RAM: \(gib(Int(ram)))
         macOS / iOS version: \(os)
         Free disk: \(freeDisk.map(gib) ?? "unknown")
-        Swiftlet version: unknown
+        Swiftlet version: \(version)
         """
     }
 
