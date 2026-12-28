@@ -152,6 +152,9 @@ func runInfo(_ modelKey: String) {
     print("  experts: \(cfg.expertCount) x \(cfg.layerCount) layers = \(cfg.routedExpertTotal) blobs, top-\(cfg.expertTopK) + 1 shared")
     print("  expert blob (int4 g64): \(mib(cfg.expertBlobBytesInt4G64)) -> layer file ~\(gib(cfg.expertBlobBytesInt4G64 * cfg.expertCount))")
     print("  expert pool on SSD: ~\(gib(cfg.expertBlobBytesInt4G64 * cfg.routedExpertTotal))")
+    if let table = cfg.ngramBudgetInt4G64 {
+        print("  n-gram table on SSD: ~\(gib(table.bytes)), \(table.rowsPerToken) rows per token")
+    }
     print("  cold IO per token: \(cfg.routedFetchesPerToken) fetches, ~\(mib(cfg.expertBlobBytesInt4G64 * cfg.routedFetchesPerToken))")
     print("  KV per token (fp16, GQA layers only): \(cfg.kvBytesPerToken) B; 8K ctx = \(mib(cfg.kvBytesPerToken * 8192))")
     print("  DeltaNet fixed state: \(mib(cfg.deltaNetStateBytes))")

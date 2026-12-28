@@ -1,6 +1,6 @@
 import Foundation
 
-/// Architecture description for the Qwen3-Next / Qwen3.5-MoE hybrid family.
+/// Architecture description for the Qwen3-Next, Qwen3.5-MoE and Qwen4-MoE hybrids.
 ///
 /// The family interleaves Gated DeltaNet linear-attention layers with gated GQA
 /// full-attention layers (`fullAttentionInterval`, 1-based: every Nth layer is
@@ -11,6 +11,7 @@ public struct ArchConfig: Sendable, Equatable {
     public enum Family: String, Sendable {
         case qwen3Next = "qwen3_next"
         case qwen3_5Moe = "qwen3_5_moe"
+        case qwen4Moe = "qwen4_moe"
     }
 
     public let family: Family
@@ -47,6 +48,7 @@ public struct ArchConfig: Sendable, Equatable {
     public let moeIntermediateSize: Int
     public let sharedExpertIntermediateSize: Int
     public let normTopKProb: Bool
+    public let ngram: QwenConfig.NGramConfig?
 
     // MARK: - Derived layout facts
 
@@ -65,8 +67,22 @@ public struct ArchConfig: Sendable, Equatable {
     /// Bytes for one expert at MLX affine int4, group 64 (4 bits + bf16 scale
     /// + bf16 bias per 64 weights = 4.5 bits/weight effective).
     public var expertBlobBytesInt4G64: Int {
-        let bits = expertParamCount * 4 + (expertParamCount / 64) * 32
-        return bits / 8
+        bytesInt4G64(expertParamCount)
+    }
+
+    private func bytesInt4G64(_ weights: Int) -> Int {
+        (weights * 4 + (weights / 64) * 32) / 8
+    }
+
+    /// One row per head per PLE layer. Each head has its own prime-sized table.
+    public var ngramBudgetInt4G64: (bytes: Int, rowsPerToken: Int)? {
+        guard let ngram else { return nil }
+        var rows = 0
+        for i in ngram.layers.indices {
+            let hash = NGramHash(config: ngram, vocabSize: vocabSize, pleIndex: i)
+            rows += hash.headSizes.reduce(0, +)
+        }
+        return (bytesInt4G64(rows * ngram.headDim), ngram.heads * ngram.layers.count)
     }
 
     /// KV bytes per token across the full-attention layers only (fp16 K and V).
@@ -107,7 +123,8 @@ public struct ArchConfig: Sendable, Equatable {
         expertTopK: 10,
         moeIntermediateSize: 512,
         sharedExpertIntermediateSize: 512,
-        normTopKProb: true
+        normTopKProb: true,
+        ngram: nil
     )
 
     public static let qwen3_5_397B = ArchConfig(
@@ -135,7 +152,8 @@ public struct ArchConfig: Sendable, Equatable {
         expertTopK: 10,
         moeIntermediateSize: 1024,
         sharedExpertIntermediateSize: 1024,
-        normTopKProb: true
+        normTopKProb: true,
+        ngram: nil
     )
 
     public static let qwen3_6_35B = ArchConfig(
@@ -163,12 +181,47 @@ public struct ArchConfig: Sendable, Equatable {
         expertTopK: 8,
         moeIntermediateSize: 512,
         sharedExpertIntermediateSize: 512,
-        normTopKProb: true
+        normTopKProb: true,
+        ngram: nil
+    )
+
+    /// Leonickson/Qwen4-35B-A3B-qpack, config.json (text_config).
+    public static let qwen4_35B = ArchConfig(
+        family: .qwen4Moe,
+        name: "Qwen4-35B-A3B",
+        repackSource: "Leonickson/Qwen4-35B-A3B-qpack",
+        hiddenSize: 2048,
+        layerCount: 40,
+        fullAttentionInterval: 4,
+        vocabSize: 248_320,
+        tieWordEmbeddings: false,
+        rmsNormEps: 1e-6,
+        attnHeads: 16,
+        kvHeads: 2,
+        headDim: 256,
+        partialRotaryFactor: 0.25,
+        ropeTheta: 10_000_000,
+        maxPositionEmbeddings: 1_048_576,
+        linearVHeads: 32,
+        linearKHeads: 16,
+        linearKHeadDim: 128,
+        linearVHeadDim: 128,
+        convKernelSize: 4,
+        expertCount: 256,
+        expertTopK: 8,
+        moeIntermediateSize: 512,
+        sharedExpertIntermediateSize: 512,
+        normTopKProb: true,
+        ngram: .init(
+            layers: [1], ngramSize: 3, headsPerNgram: 8, vocabSizeBase: 10_000_000,
+            embedDim: 2048, convKernelSize: 4, seed: 1234, eosTokenId: 248_044
+        )
     )
 
     public static let known: [String: ArchConfig] = [
         "qwen3-next-80b": .qwen3Next80B,
         "qwen3.5-397b": .qwen3_5_397B,
         "qwen3.6-35b": .qwen3_6_35B,
+        "qwen4-35b": .qwen4_35B,
     ]
 }
