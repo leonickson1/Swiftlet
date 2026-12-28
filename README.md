@@ -87,7 +87,11 @@ parameters (about 3B for the 35B and 80B, about 17B for the 397B) far more than
 container size.
 
 More datapoints are welcome: post your device's numbers in the
-[benchmark thread](https://github.com/leonickson1/Swiftlet/discussions/85).
+[benchmark thread](https://github.com/leonickson1/Swiftlet/discussions/85). Run
+`swiftlet sysinfo` to print the hardware, OS and free space on the volume
+holding `~/models`. If that directory does not exist, the command checks
+your home volume. Add your release tag or commit and benchmark results
+before posting.
 
 The 35B also runs on an iPhone 17 in about 2.5 GB of RAM, at about 1 tok/s
 (measured before v0.1.0). [ANEMLL](https://www.anemll.com/) showed a 397B MoE
