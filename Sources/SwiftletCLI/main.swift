@@ -577,16 +577,12 @@ case "generate" where args.count >= 3:
         exit(1)
     }
 case "chat" where args.count >= 3:
+    let turns: [String]
+    do { turns = try parseChatTurns(Array(args.dropFirst(3))) } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
     do {
-        // Positional args after the model dir (minus flags) are user turns.
-        var turns: [String] = []
-        var skip = false
-        for a in args.dropFirst(3) {
-            if skip { skip = false; continue }
-            if a == "--max-new" || a == "--cache-gb" || a == "--system" { skip = true; continue }
-            if a.hasPrefix("--") { continue }
-            turns.append(a)
-        }
         try await runChat(
             modelDir: args[2],
             turns: turns.isEmpty ? ["What is the capital of Spain?"] : turns,
