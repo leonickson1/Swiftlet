@@ -578,15 +578,7 @@ case "generate" where args.count >= 3:
     }
 case "chat" where args.count >= 3:
     do {
-        // Positional args after the model dir (minus flags) are user turns.
-        var turns: [String] = []
-        var skip = false
-        for a in args.dropFirst(3) {
-            if skip { skip = false; continue }
-            if a == "--max-new" || a == "--cache-gb" || a == "--system" { skip = true; continue }
-            if a.hasPrefix("--") { continue }
-            turns.append(a)
-        }
+        let turns = try parseChatTurns(args.dropFirst(3))
         try await runChat(
             modelDir: args[2],
             turns: turns.isEmpty ? ["What is the capital of Spain?"] : turns,
@@ -595,6 +587,9 @@ case "chat" where args.count >= 3:
             greedy: args.contains("--greedy"),
             system: flagValue(args, "--system")
         )
+    } catch let error as UnknownChatFlag {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
     } catch {
         print("chat failed: \(error)")
         exit(1)
