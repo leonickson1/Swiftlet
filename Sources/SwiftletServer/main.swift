@@ -132,16 +132,36 @@ struct SeedField: Decodable {
 }
 
 let cliArgs = CommandLine.arguments
+if cliArgs.contains("--version") {
+    print("swiftlet-server \(SwiftletVersion.string)")
+    exit(0)
+}
 func flag(_ name: String) -> String? {
     guard let i = cliArgs.firstIndex(of: name), i + 1 < cliArgs.count else { return nil }
     return cliArgs[i + 1]
 }
+/// Parses a numeric flag, or names the bad value on stderr and exits 2.
+func numericFlag<T: LosslessStringConvertible & Comparable>(
+    _ name: String, default defaultValue: T, in range: ClosedRange<T>
+) -> T {
+    do {
+        return try parseNumericFlag(CommandLine.arguments, name, default: defaultValue, in: range)
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+}
+let usage = "usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]"
+if cliArgs.contains("--help") || cliArgs.contains("-h") {
+    print(usage)
+    exit(0)
+}
 guard let modelPath = flag("--model") else {
-    print("usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]")
+    FileHandle.standardError.write(Data("\(usage)\n".utf8))
     exit(2)
 }
-let port = Int(flag("--port") ?? "8080") ?? 8080
-let cacheGB = Double(flag("--cache-gb") ?? "2") ?? 2
+let port = numericFlag("--port", default: 8080, in: 1...65535)
+let cacheGB = numericFlag("--cache-gb", default: 2, in: cacheGBRange)
 let modelURL = URL(fileURLWithPath: modelPath)
 
 FileHandle.standardError.write(Data("loading model + tokenizer...\n".utf8))
