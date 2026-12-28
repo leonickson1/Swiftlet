@@ -37,6 +37,7 @@ let package = Package(
             ]
         ),
         .testTarget(name: "SwiftletCoreTests", dependencies: ["SwiftletCore"]),
+        .testTarget(name: "SwiftletCLITests", dependencies: ["SwiftletCLI"]),
         .testTarget(
             name: "SwiftletServerTests",
             dependencies: ["SwiftletServer", "SwiftletCore"]
