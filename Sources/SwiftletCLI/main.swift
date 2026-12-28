@@ -516,6 +516,8 @@ func numericFlag<T: LosslessStringConvertible & Comparable>(
 
 let args = CommandLine.arguments
 switch args.count >= 2 ? args[1] : "help" {
+case "--version":
+    print("swiftlet \(SwiftletVersion.string)")
 case "info" where args.count >= 3:
     runInfo(args[2])
 case "verify" where args.count >= 4:
