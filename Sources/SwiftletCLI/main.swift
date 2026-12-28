@@ -515,7 +515,8 @@ func numericFlag<T: LosslessStringConvertible & Comparable>(
 }
 
 let args = CommandLine.arguments
-switch args.count >= 2 ? args[1] : "help" {
+let command = args.count >= 2 ? args[1] : "help"
+switch command {
 case "--version":
     print("swiftlet \(SwiftletVersion.string)")
 case "info" where args.count >= 3:
@@ -600,22 +601,30 @@ case "chat" where args.count >= 3:
         exit(1)
     }
 default:
-    print("usage:")
-    print("  swiftlet info <model>            model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))")
-    print("  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture")
-    print("  swiftlet sysinfo                 machine details for benchmark reports")
-    print("  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module")
-    print("  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]")
-    print("  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]")
-    print("  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]")
-    print("")
-    print("  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache")
-    print("  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)")
-    print("  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step")
-    print("  --cache-policy  with --gpu on a .qpack: expert cache eviction, lru (default) or lfu")
-    print("  --no-page-cache  with --gpu on a .qpack: expert misses bypass the OS file cache, so each is a device read (experiment control)")
-    print("  --lookahead      with --gpu on a .qpack: measure or prefetch, guess each next layer's experts from its router (experimental)")
-    print("  --lookahead-width  experts guessed per layer with --lookahead (default: the model's top-k)")
-    print("  --prompts-file  run every prompt in a JSONL suite back to back in one process (one model, one expert cache); see docs/CACHE_SUITE.md")
-    print("  --trace-steps  with --gpu on a .qpack: one JSON line per step (timing, expert fetch tiers, routing); see docs/CACHE_AB.md")
+    let usage = [
+        "usage:",
+        "  swiftlet info <model>            model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
+        "  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture",
+        "  swiftlet sysinfo                 machine details for benchmark reports",
+        "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",
+        "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
+        "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
+        "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
+        "",
+        "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
+        "  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)",
+        "  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step",
+        "  --cache-policy  with --gpu on a .qpack: expert cache eviction, lru (default) or lfu",
+        "  --no-page-cache  with --gpu on a .qpack: expert misses bypass the OS file cache, so each is a device read (experiment control)",
+        "  --lookahead      with --gpu on a .qpack: measure or prefetch, guess each next layer's experts from its router (experimental)",
+        "  --lookahead-width  experts guessed per layer with --lookahead (default: the model's top-k)",
+        "  --prompts-file  run every prompt in a JSONL suite back to back in one process (one model, one expert cache); see docs/CACHE_SUITE.md",
+        "  --trace-steps  with --gpu on a .qpack: one JSON line per step (timing, expert fetch tiers, routing); see docs/CACHE_AB.md",
+    ].joined(separator: "\n")
+    if ["help", "--help", "-h"].contains(command) {
+        print(usage)
+    } else {
+        FileHandle.standardError.write(Data("\(usage)\n".utf8))
+        exit(2)
+    }
 }
