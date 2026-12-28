@@ -16,6 +16,11 @@
 
 **Run 35B and 80B Qwen models on ordinary Apple devices, including iPhones.**
 
+<p align="center">
+  <img src="docs/images/hero-80b.gif" alt="Real-time recording of swiftlet chat answering a question with Qwen3-Next-80B on a 48 GB M5 Pro MacBook Pro. The answer streams at 15 tokens per second while the swiftlet process uses 3.3 GiB of memory, next to 41.8 GiB of model weights on disk.">
+</p>
+<p align="center"><em>Real time, not sped up: Qwen3-Next-80B on a 48 GB M5 Pro MacBook Pro, with Swiftlet using 3.3 GiB of memory for 41.8 GiB of weights.</em></p>
+
 Built by [Monish Soundar Raj](https://monishsoundarraj.com).
 
 Swiftlet is a Swift + Metal runtime for the Qwen3-Next, Qwen3.5/3.6 and Qwen4
