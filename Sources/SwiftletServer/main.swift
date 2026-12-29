@@ -200,6 +200,7 @@ let foldDeveloperRole: Bool = !templateNamesDeveloperRole(
 )
 // One request at a time: the session mutates shared conversation state.
 let generationQueue = DispatchQueue(label: "swiftlet.generation")
+let serverShutdown = ServerShutdown()
 
 /// Owns every generation associated with one HTTP/1 connection. NIO invokes
 /// `channelInactive` as soon as a peer disconnects, even while its request is
@@ -213,15 +214,24 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
 
     private let lock = NSLock()
     private var jobs: [String: Job] = [:]
+    private let shutdown: ServerShutdown
 
+    init(shutdown: ServerShutdown = ServerShutdown()) {
+        self.shutdown = shutdown
+    }
+
+    /// Returns false, and owns nothing, when the server is shutting down.
+    @discardableResult
     func register(
         id: String,
         cancellation: GenerationCancellation,
         heartbeat: RepeatedTask? = nil
-    ) {
+    ) -> Bool {
+        guard shutdown.admit(cancellation) else { return false }
         lock.lock()
         jobs[id] = Job(cancellation: cancellation, heartbeat: heartbeat)
         lock.unlock()
+        return true
     }
 
     /// Attaches a heartbeat after the initial SSE head is submitted. If that
@@ -255,6 +265,7 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
         let job = jobs.removeValue(forKey: id)
         lock.unlock()
         job?.heartbeat?.cancel()
+        if let job { shutdown.finish(job.cancellation) }
     }
 
     /// Cancels and removes only the request whose write failed.
@@ -265,6 +276,7 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
         lock.unlock()
         job?.cancellation.cancel()
         job?.heartbeat?.cancel()
+        if let job { shutdown.finish(job.cancellation) }
         return job != nil
     }
 
@@ -276,6 +288,7 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
         for job in pending {
             job.cancellation.cancel()
             job.heartbeat?.cancel()
+            shutdown.finish(job.cancellation)
         }
     }
 }
@@ -498,12 +511,11 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 
 @Sendable func openAIFinishReason(_ reason: GenerationFinishReason?) -> String? {
     switch reason {
-    case .length: return "length"
+    // A cancelled answer only reaches a client when the server shuts down:
+    // it was cut short, as with `max_tokens`.
+    case .length, .cancelled: return "length"
     case .stop: return "stop"
-    // Cancellation normally coincides with an inactive channel and therefore
-    // writes no terminal chunk. If it is observed on an active channel, omit
-    // the field instead of inventing a non-standard OpenAI finish reason.
-    case .cancelled, nil: return nil
+    case nil: return nil
     }
 }
 
@@ -543,7 +555,7 @@ final class HTTPHandler: ChannelInboundHandler {
     /// the rest of that request's parts are dropped, the refusal is on the
     /// wire and the connection closes behind it.
     private var refused = false
-    private let generationOwner = ConnectionGenerationOwner()
+    private let generationOwner = ConnectionGenerationOwner(shutdown: serverShutdown)
 
     func channelInactive(context: ChannelHandlerContext) {
         generationOwner.cancelAll()
@@ -657,7 +669,11 @@ final class HTTPHandler: ChannelInboundHandler {
         let channel = context.channel
         let cancellation = GenerationCancellation()
         let owner = generationOwner
-        owner.register(id: id, cancellation: cancellation)
+        guard owner.register(id: id, cancellation: cancellation) else {
+            respondJSON(context, status: .serviceUnavailable,
+                        data: jsonData(["error": "server is shutting down"]), closeAfterFlush: true)
+            return
+        }
 
         /// Every chat write is observed. A failed outbound future cancels this
         /// request's token (never a neighboring connection/request), tears down
@@ -740,7 +756,9 @@ final class HTTPHandler: ChannelInboundHandler {
             // The channel may have disappeared while this request waited
             // behind another generation. Do not even construct a stream in
             // that case: prompt preparation and prefill must never start.
-            guard !cancellation.isCancelled else {
+            // Cancelled with the channel still open is a shutdown: streamChat
+            // ends at once and the client gets its (empty) final response.
+            guard channel.isActive else {
                 eventLoop.execute { owner.finish(id: id) }
                 return
             }
@@ -766,7 +784,7 @@ final class HTTPHandler: ChannelInboundHandler {
                     ).utf8))
 
                     eventLoop.execute {
-                        guard channel.isActive, m.finishReason != .cancelled else {
+                        guard channel.isActive else {
                             cancellation.cancel()
                             owner.failWrite(id: id)
                             return
@@ -896,5 +914,21 @@ let bootstrap = ServerBootstrap(group: group)
     }
 
 let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
+// The first Ctrl-C or SIGTERM lets answers in flight end properly, the next
+// one exits at once.
+let signalQueue = DispatchQueue(label: "swiftlet.signals")
+let signalSources = [SIGINT, SIGTERM].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: signalQueue)
+    source.setEventHandler { @Sendable in
+        guard serverShutdown.begin() else { exit(1) }
+        FileHandle.standardError.write(Data("shutting down\n".utf8))
+        channel.close(promise: nil)
+    }
+    source.resume()
+    return source
+}
 print("swiftlet-server listening on http://127.0.0.1:\(port)/v1 (model: \(modelName))")
 try await channel.closeFuture.get()
+guard await serverShutdown.drain(seconds: 5) else { exit(1) }
+try await group.shutdownGracefully()

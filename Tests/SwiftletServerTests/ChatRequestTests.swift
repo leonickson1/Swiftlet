@@ -131,7 +131,7 @@ import SwiftletCore
     @Test func finishReasonMappingIsTruthful() {
         #expect(openAIFinishReason(.stop) == "stop")
         #expect(openAIFinishReason(.length) == "length")
-        #expect(openAIFinishReason(.cancelled) == nil)
+        #expect(openAIFinishReason(.cancelled) == "length")
         #expect(openAIFinishReason(nil) == nil)
     }
 
