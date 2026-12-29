@@ -112,7 +112,10 @@ import Testing
     }
 
     /// The shipped default is the S1b schedule with a bounded chunk.
-    @Test func defaultPrefillModeIsLayerMajor() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func defaultPrefillModeIsLayerMajor() throws {
         let dir = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
         let model = try QwenMetalModel(modelDir: dir)
         #expect(model.prefillMode == .layerMajor(chunkTokens: 512))
@@ -227,33 +230,48 @@ import Testing
         )
     }
 
-    @Test func layerMajorMatchesSequentialOnQuantizedTiny() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func layerMajorMatchesSequentialOnQuantizedTiny() throws {
         try Self.compare("tiny-model-q4", chunkTokens: 32,
                          baseline: Self.q4Baseline, decodeBaseline: MetalModelTests.q4Baseline)
     }
 
-    @Test func layerMajorMatchesSequentialOnQwen35Tiny() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func layerMajorMatchesSequentialOnQwen35Tiny() throws {
         try Self.compare("tiny-model-q35", chunkTokens: 32,
                          baseline: Self.q35Baseline, decodeBaseline: MetalModelTests.q35Baseline)
     }
 
     /// A prompt longer than the chunk crosses chunk boundaries with the same
     /// math: chunks of 2/2/1 must reproduce the sequential state exactly.
-    @Test func chunkedPrefillSpansThePrompt() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func chunkedPrefillSpansThePrompt() throws {
         try Self.compare("tiny-model-q4", chunkTokens: 2,
                          baseline: Self.q4Baseline, decodeBaseline: MetalModelTests.q4Baseline)
     }
 
     /// chunkTokens=1 degenerates to token order — the boundary case where
     /// layer-major and token-major visit (token, layer) identically.
-    @Test func singleTokenChunksDegenerateToTokenOrder() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func singleTokenChunksDegenerateToTokenOrder() throws {
         try Self.compare("tiny-model-q4", chunkTokens: 1,
                          baseline: Self.q4Baseline, decodeBaseline: MetalModelTests.q4Baseline)
     }
 
     /// The split DeltaNet layout (q35) must batch across chunk boundaries
     /// too: 4 in_proj dispatches per chunk instead of per token.
-    @Test func chunkedPrefillSpansThePromptOnQwen35() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func chunkedPrefillSpansThePromptOnQwen35() throws {
         try Self.compare("tiny-model-q35", chunkTokens: 2,
                          baseline: Self.q35Baseline, decodeBaseline: MetalModelTests.q35Baseline)
     }
@@ -262,7 +280,10 @@ import Testing
     /// produce bitwise-identical final logits, because each batched GEMV row
     /// computes exactly the unbatched kernel's arithmetic and the recurrent
     /// stages keep ascending token order.
-    @Test(arguments: ["tiny-model-q4", "tiny-model-q35"])
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"),
+        arguments: ["tiny-model-q4", "tiny-model-q35"]
+    )
     func chunkSizeIsBitwiseIrrelevant(modelName: String) throws {
         let dir = Self.fixturesDir.appendingPathComponent(modelName)
         let tokens = [1, 5, 9, 42, 7]
@@ -287,7 +308,10 @@ import Testing
     /// token-major schedule is the reference, bit for bit: logits, KV rows,
     /// indexer keys, and the next token. A chunk holding a sparse query costs
     /// one more buffer per attention layer, for the picks scored in between.
-    @Test func sparseQueriesPrefillInChunks() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func sparseQueriesPrefillInChunks() throws {
         let dir = Self.fixturesDir.appendingPathComponent("tiny-model-qwen4")
         let fixtures = try SafetensorsFile(
             url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
@@ -419,15 +443,24 @@ import Testing
         }
     }
 
-    @Test func unionsMatchThePlanOnQuantizedTiny() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func unionsMatchThePlanOnQuantizedTiny() throws {
         try Self.expectUnionsMatchPlan("tiny-model-q4", chunkTokens: 32)
     }
 
-    @Test func unionsMatchThePlanOnQwen35Tiny() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func unionsMatchThePlanOnQwen35Tiny() throws {
         try Self.expectUnionsMatchPlan("tiny-model-q35", chunkTokens: 32)
     }
 
-    @Test func chunkedUnionsMatchPerChunkPlans() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func chunkedUnionsMatchPerChunkPlans() throws {
         try Self.expectUnionsMatchPlan("tiny-model-q4", chunkTokens: 2)
     }
 
@@ -437,7 +470,10 @@ import Testing
     /// its expert-cache traffic must be exactly one union fetch per layer:
     /// the cache sees sum(union sizes) requests for the whole prompt, not
     /// tokens x top-k.
-    @Test func layerMajorQpackStreamingMatchesSequential() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func layerMajorQpackStreamingMatchesSequential() throws {
         let src = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
         let out = FileManager.default.temporaryDirectory
             .appendingPathComponent("tiny-q4-s1b-\(UUID().uuidString).qpack")
@@ -523,7 +559,10 @@ import Testing
     /// KV rows, the indexer's and n-gram block's state, and the next token.
     /// Every chunk still costs one buffer per layer; only the tails merge,
     /// one per sweep.
-    @Test(arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"])
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"),
+        arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"]
+    )
     func sweepsMatchChunkByChunk(modelName: String) throws {
         let dir = Self.fixturesDir.appendingPathComponent(modelName)
         let fixtures = try SafetensorsFile(
@@ -563,7 +602,10 @@ import Testing
     /// On a cache smaller than one pass over the layers, a prompt of several
     /// chunks reads each expert it routes to once, not once per chunk. The
     /// experts the last tokens chose are what decode finds resident.
-    @Test func sweepReadsEachExpertOnce() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func sweepReadsEachExpertOnce() throws {
         let src = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
         let out = FileManager.default.temporaryDirectory
             .appendingPathComponent("tiny-q4-sweep-\(UUID().uuidString).qpack")
@@ -610,7 +652,10 @@ import Testing
 
     /// A sweep can be cancelled between any two of its buffers, and what it
     /// leaves behind does not reach a conversation started afterwards.
-    @Test func cancelledSweepLeavesTheModelUsable() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func cancelledSweepLeavesTheModelUsable() throws {
         let model = try QwenMetalModel(modelDir: Self.fixturesDir.appendingPathComponent("tiny-model-q4"))
         model.prefillMode = .layerMajor(chunkTokens: 4)
         model.prefillSweepOverride = 16
@@ -635,7 +680,10 @@ import Testing
     /// same greedy token, logits within the CPU comparison's tolerance, over
     /// chunks, sweeps and Qwen4's sparse queries. From .qpack containers, as
     /// the raw fixtures' weights sit at odd file offsets.
-    @Test(arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"])
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"),
+        arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"]
+    )
     func blockKernelsMatchTokenMajorToRounding(modelName: String) throws {
         let dir = try BatchedGemvTests.repacked(modelName)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -672,7 +720,10 @@ import Testing
     /// run an expert's few tokens on the exact kernels instead — but each
     /// token's own sums do not depend on its company or position
     /// (MetalKernelTests.gemvBlockRowIndependentOfCompanionsAndPosition).
-    @Test(arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"])
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"),
+        arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"]
+    )
     func blockKernelSplitsAgree(modelName: String) throws {
         let dir = try BatchedGemvTests.repacked(modelName)
         defer { try? FileManager.default.removeItem(at: dir) }

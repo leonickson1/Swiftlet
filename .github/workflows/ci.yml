@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: swift build + swift test (macOS 15 arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # Package.swift needs swift-tools-version 6.2; the image's default
+      # Xcode 16.4 toolchain is older, so select an Xcode 26 toolchain and
+      # show it in the log.
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          swift --version
+
+      - name: Cache .build
+        uses: actions/cache@v6
+        with:
+          path: .build
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-
+
+      - name: swift build
+        run: swift build
+
+      - name: swift test
+        shell: bash
+        run: |
+          set -o pipefail
+          # --no-parallel: the timing-sensitive cancellation tests in
+          # TextGeneratorTests, SwiftletSessionTests and
+          # MemoryPressureBudgetTests flake under Swift Testing's default
+          # parallel execution; the serial run passes all 300 core tests.
+          swift test --no-parallel 2>&1 | tee swift-test.log
+          # GPU tests skip themselves when no usable Metal device exists;
+          # report the number after the run (Swift Testing logs one line
+          # per skipped test: `Test ... skipped: "no usable Metal GPU"`).
+          echo "Skipped tests: $(grep -c 'Test .* skipped' swift-test.log || true)"
+
+      - name: swift build -c release
+        run: swift build -c release

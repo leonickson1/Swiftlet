@@ -65,7 +65,10 @@ import Testing
     /// The streaming installer (local-source mode exercises the same routing
     /// code as the HTTP path) must produce a container byte-identical to the
     /// standard repacker's, and the GPU model must run from it.
-    @Test func streamingInstallMatchesRepacker() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func streamingInstallMatchesRepacker() throws {
         let src = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
         let viaRepack = FileManager.default.temporaryDirectory
             .appendingPathComponent("tiny-repack-\(UUID().uuidString).qpack")

@@ -7,7 +7,10 @@ import Testing
 /// with the cache's own counters call for call, classify every miss by
 /// where its bytes came from, and leave the untraced path untouched.
 @Suite struct ExpertFetchTraceTests {
-    @Test func recordsAgreeWithTheCountersCallForCall() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func recordsAgreeWithTheCountersCallForCall() throws {
         let out = try ExpertCacheTests.repackedTiny()
         defer { try? FileManager.default.removeItem(at: out) }
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -69,7 +72,10 @@ import Testing
         #expect(sink.drain().isEmpty)
     }
 
-    @Test func detachedCacheRecordsNothing() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func detachedCacheRecordsNothing() throws {
         let out = try ExpertCacheTests.repackedTiny()
         defer { try? FileManager.default.removeItem(at: out) }
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -160,7 +166,10 @@ import Testing
 
     /// --no-page-cache changes where a miss's bytes come from, never what
     /// they are, whether set before the layer files open or after.
-    @Test func bypassingThePageCacheReadsTheSameBytes() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func bypassingThePageCacheReadsTheSameBytes() throws {
         let out = try ExpertCacheTests.repackedTiny()
         defer { try? FileManager.default.removeItem(at: out) }
         let plainReader = try QpackExpertReader(containerDir: out)

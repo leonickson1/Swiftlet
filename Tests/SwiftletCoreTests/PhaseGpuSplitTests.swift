@@ -8,7 +8,10 @@ import Testing
 /// publishing zeros that look like measurements, and os_signpost intervals
 /// must cover exactly the scopes the timeline already reports so Instruments
 /// can see the phases.
-@Suite struct PhaseGpuSplitTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct PhaseGpuSplitTests {
     static let fixturesDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()

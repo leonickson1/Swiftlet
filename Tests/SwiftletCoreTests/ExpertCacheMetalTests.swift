@@ -7,7 +7,10 @@ import Testing
 /// byte over a 16 KiB page. The repacker page-aligns real strides, so this is
 /// the only way to make `MTLBuffer.allocatedSize` exceed the stride and drive
 /// the cache into its physical-cap path on current Apple devices.
-@Suite struct ExpertCacheMetalTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct ExpertCacheMetalTests {
     static let stride = 16_385
     static let expertCount = 16
     static let layerCount = 4

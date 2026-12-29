@@ -7,7 +7,10 @@ import Testing
 /// (hit/miss counts in every bench log), so the S3c fast path -- flat-array
 /// victim scan, batched concurrent preads -- must reproduce the original
 /// dictionary-scanned, one-pread-at-a-time policy decision for decision.
-@Suite struct ExpertCacheTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct ExpertCacheTests {
     static let fixturesDir = MetalModelTests.fixturesDir
 
     /// Verbatim transcription of the pre-S3c policy (`buffers` +

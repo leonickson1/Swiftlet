@@ -54,7 +54,10 @@ import Testing
         }
     }
 
-    @Test func realModelStepsRejectBeforeStateMutation() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func realModelStepsRejectBeforeStateMutation() throws {
         let modelDir = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
         let oversized = [Int](repeating: 1, count: 513)
 
@@ -78,7 +81,10 @@ import Testing
 
     /// Rejection on already-primed state: one accepted token first, so the
     /// metrics assertions cannot be satisfied by a step that never ran.
-    @Test func primedStateRejectsExactOverflowWithoutMutation() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func primedStateRejectsExactOverflowWithoutMutation() throws {
         let modelDir = Self.fixturesDir.appendingPathComponent("tiny-model-q4")
         let fillsWindow = [Int](repeating: 1, count: 512)
 

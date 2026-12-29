@@ -4,7 +4,10 @@ import Testing
 @testable import SwiftletCore
 
 /// Metal kernels vs exact CPU references on deterministic pseudo-random data.
-@Suite struct MetalKernelTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct MetalKernelTests {
     /// Deterministic LCG so failures reproduce.
     struct Rand {
         var s: UInt64

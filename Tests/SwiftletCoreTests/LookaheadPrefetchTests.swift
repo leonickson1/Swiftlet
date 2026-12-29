@@ -5,7 +5,10 @@ import Testing
 
 /// Router lookahead and background expert prefetch may change when bytes
 /// arrive and what stays cached, never what the model computes.
-@Suite struct LookaheadPrefetchTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct LookaheadPrefetchTests {
     /// A prefetched blob is byte-identical to the file, and requesting it
     /// counts as a hit on a used prefetch.
     @Test func prefetchedBlobsMatchTheFile() throws {
