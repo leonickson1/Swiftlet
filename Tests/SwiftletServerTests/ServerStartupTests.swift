@@ -87,16 +87,28 @@ import SwiftletCore
     @Test func noModelFlagIsAUsageError() throws {
         let run = try run([])
         #expect(run.status == 2)
-        #expect(run.stdout.contains("usage: swiftlet-server --model <dir>"))
+        #expect(run.stdout.isEmpty)
+        expectUsage(run.stderr)
+    }
+
+    @Test func helpNamesTheExitCodesOnStdout() throws {
+        let run = try run(["--help"])
+        #expect(run.status == 0)
+        #expect(run.stderr.isEmpty)
+        expectUsage(run.stdout)
+    }
+
+    private func expectUsage(_ text: String) {
+        #expect(text.contains("usage: swiftlet-server --model <dir>"), Comment(rawValue: text))
         for kind in [StartupFailure.container(""), .config(""), .resource(""), .backend("")] {
-            #expect(run.stdout.contains("\(kind.exitCode) \(kind.kindName)"))
+            #expect(text.contains("\n  \(kind.exitCode) \(kind.kindName)\n"), Comment(rawValue: text))
         }
     }
 
     @Test func missingModelDirectoryExitsAsContainer() throws {
         let missing = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftlet-server-missing-\(UUID().uuidString)")
-        let run = try run(["--model", missing.path, "--port", "0"])
+        let run = try run(["--model", missing.path, "--port", "65535"])
         #expect(run.status == StartupFailure.container("").exitCode, Comment(rawValue: run.stderr))
         #expect(run.stderr.contains("swiftlet-server: startup failed (container): "), Comment(rawValue: run.stderr))
         #expect(run.stderr.contains("tokenizer.json"), Comment(rawValue: run.stderr))
@@ -116,7 +128,7 @@ import SwiftletCore
         config["model_type"] = "glm5_next"
         try JSONSerialization.data(withJSONObject: config).write(to: configURL)
 
-        let run = try run(["--model", copy.path, "--port", "0"])
+        let run = try run(["--model", copy.path, "--port", "65535"])
         #expect(run.status == StartupFailure.config("").exitCode, Comment(rawValue: run.stderr))
         #expect(run.stderr.contains("swiftlet-server: startup failed (config): "), Comment(rawValue: run.stderr))
         #expect(run.stderr.contains("glm5_next"), Comment(rawValue: run.stderr))

@@ -36,6 +36,8 @@ import Tokenizers
     @Test func containerErrorsAreContainer() {
         #expect(kind(Checkpoint.Error.missingConfig("/m")) == "container")
         #expect(kind(Checkpoint.Error.missingTensor("model.norm.weight")) == "container")
+        #expect(kind(Checkpoint.Error.malformedIndex(
+            path: "/m/model.safetensors.index.json", reason: "weight_map is empty")) == "container")
         #expect(kind(Checkpoint.Error.badShape("corrupt container: empty expert layout")) == "container")
         #expect(kind(Qpack.Error.notAContainer("/m")) == "container")
         #expect(kind(Qpack.Error.missingFile("packed_experts/layer_02.bin")) == "container")
