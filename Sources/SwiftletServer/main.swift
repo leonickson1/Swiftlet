@@ -638,8 +638,8 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 
 @Sendable func openAIFinishReason(_ reason: GenerationFinishReason?) -> String? {
     switch reason {
-    // A cancelled answer only reaches a client when the server shuts down:
-    // it was cut short, as with `max_tokens`.
+    // A cancelled answer reaches a client only when the server shuts down or
+    // the cache is flushed: it was cut short, as with `max_tokens`.
     case .length, .cancelled: return "length"
     case .stop: return "stop"
     case nil: return nil
@@ -679,11 +679,14 @@ final class HTTPHandler: ChannelInboundHandler {
     private let session: SwiftletSession
     private let modelName: String
     private let generationQueue: DispatchQueue
+    private let generationOwner: ConnectionGenerationOwner
 
-    init(session: SwiftletSession, modelName: String, generationQueue: DispatchQueue) {
+    init(session: SwiftletSession, modelName: String, generationQueue: DispatchQueue,
+         shutdown: ServerShutdown) {
         self.session = session
         self.modelName = modelName
         self.generationQueue = generationQueue
+        generationOwner = ConnectionGenerationOwner(shutdown: shutdown)
     }
 
     private var requestHead: HTTPRequestHead?
@@ -692,7 +695,6 @@ final class HTTPHandler: ChannelInboundHandler {
     /// the rest of that request's parts are dropped, the refusal is on the
     /// wire and the connection closes behind it.
     private var refused = false
-    private let generationOwner = ConnectionGenerationOwner(shutdown: serverShutdown)
 
     func channelInactive(context: ChannelHandlerContext) {
         generationOwner.cancelAll()
@@ -896,7 +898,8 @@ final class HTTPHandler: ChannelInboundHandler {
             // behind another generation. Do not even construct a stream in
             // that case: prompt preparation and prefill must never start.
             // Cancelled with the channel still open is a shutdown: streamChat
-            // ends at once and the client gets its (empty) final response.
+            // ends at once and the client gets its (empty) final response. A
+            // flush cancels only the generation that is already running.
             guard channel.isActive else {
                 eventLoop.execute { owner.finish(id: id) }
                 return
@@ -938,10 +941,6 @@ final class HTTPHandler: ChannelInboundHandler {
                         guard channel.isActive else {
                             cancellation.cancel()
                             owner.failWrite(id: id)
-                            // Flush can cancel a generation whose client is
-                            // still connected. End that SSE connection too;
-                            // there is no OpenAI finish reason for cancellation.
-                            if channel.isActive { channel.close(promise: nil) }
                             return
                         }
                         owner.stopHeartbeat(id: id)
@@ -1068,7 +1067,8 @@ let bootstrap = ServerBootstrap(group: group)
     .childChannelInitializer { channel in
         channel.pipeline.configureHTTPServerPipeline().flatMap {
             channel.pipeline.addHandler(HTTPHandler(
-                session: session, modelName: modelName, generationQueue: generationQueue))
+                session: session, modelName: modelName, generationQueue: generationQueue,
+                shutdown: serverShutdown))
         }
     }
 

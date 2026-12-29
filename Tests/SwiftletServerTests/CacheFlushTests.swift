@@ -83,12 +83,14 @@ import Testing
     ) async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let queue = DispatchQueue(label: "swiftlet.test.generation")
+        let shutdown = ServerShutdown()
         do {
             let server = try await ServerBootstrap(group: group)
                 .childChannelInitializer { channel in
                     channel.pipeline.configureHTTPServerPipeline().flatMap {
                         channel.pipeline.addHandler(HTTPHandler(
-                            session: session, modelName: "test", generationQueue: queue))
+                            session: session, modelName: "test", generationQueue: queue,
+                            shutdown: shutdown))
                     }
                 }
                 .bind(host: "127.0.0.1", port: 0).get()
@@ -172,13 +174,7 @@ import Testing
             model.blockNextDecode()
             let streamRequest = chat(base, messages: next, stream: true)
             let stream = Task {
-                do {
-                    _ = try await URLSession.shared.data(for: streamRequest)
-                } catch let error as URLError {
-                    // EOF can be reported as a lost connection or an
-                    // incomplete chunked response. A timeout is not an end.
-                    #expect(error.code == .networkConnectionLost || error.code == .cannotParseResponse)
-                }
+                String(decoding: try await URLSession.shared.data(for: streamRequest).0, as: UTF8.self)
             }
             defer { stream.cancel() }
             let deadline = Date().addingTimeInterval(1)
@@ -190,7 +186,11 @@ import Testing
             let (_, response) = try await URLSession.shared.data(for:
                 request(base, path: "v1/cache/flush"))
             #expect((response as? HTTPURLResponse)?.statusCode == 200)
-            try await stream.value
+            // The interrupted stream ends as it does on shutdown: a finish
+            // chunk that says the answer was cut short, then [DONE].
+            let events = try await stream.value
+            #expect(events.contains("\"finish_reason\":\"length\""), Comment(rawValue: events))
+            #expect(events.hasSuffix("data: [DONE]\n\n"), Comment(rawValue: events))
             #expect(session.lastMetrics.finishReason == .cancelled)
             #expect(session.lastMetrics.generatedTokens == 1)
 
