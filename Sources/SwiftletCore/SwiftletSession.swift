@@ -109,15 +109,7 @@ public final class SwiftletSession: @unchecked Sendable {
         let thinkTag = tokenizer.encode(text: "<think>")
         let thinkSwitch = !usesThinkPrompt && !thinkTag.isEmpty && probe.count >= thinkTag.count
             && Array(probe.suffix(thinkTag.count)) == thinkTag
-        if thinkSwitch {
-            renderMessages = {
-                try tokenizer.applyChatTemplate(messages: $0, tools: nil, additionalContext: ["enable_thinking": false])
-            }
-            closedThinkBlock = "<think></think>"
-        } else {
-            renderMessages = { try tokenizer.applyChatTemplate(messages: $0) }
-            closedThinkBlock = usesThinkPrompt ? "<think>\n\n</think>\n\n" : ""
-        }
+        closedThinkBlock = thinkSwitch ? "<think></think>" : (usesThinkPrompt ? "<think>\n\n</think>\n\n" : "")
         generationCleanupHook = nil
         print("[SwiftletSession] tokenizer ok; building Metal model...")
         do {
@@ -141,6 +133,10 @@ public final class SwiftletSession: @unchecked Sendable {
             usesGPU = false
         }
         config = model.config
+        let modelType = config.modelType
+        renderMessages = {
+            try Self.renderChatTemplate($0, tokenizer: tokenizer, modelType: modelType, bareThinkTag: thinkSwitch)
+        }
         generator = TextGenerator(model: model)
         // Special tokens (think tags, chat markup, FIM markers, vision and
         // tool tags) are never legitimate chat output, but a model pushed off
@@ -389,6 +385,18 @@ public final class SwiftletSession: @unchecked Sendable {
             print("[SwiftletSession] deferred cache budget applied: \(Self.gb(gb))")
         }
         generationCleanupHook?()
+    }
+
+    /// Flash-Next's template also adds reasoning instructions to the system
+    /// message. Closing the think block alone would leave them in the prompt.
+    package static func renderChatTemplate(
+        _ messages: [[String: String]], tokenizer: Tokenizer, modelType: String, bareThinkTag: Bool = false
+    ) throws -> [Int] {
+        if bareThinkTag || modelType.hasPrefix("qwen4_exp") {
+            return try tokenizer.applyChatTemplate(
+                messages: messages, tools: nil, additionalContext: ["enable_thinking": false])
+        }
+        return try tokenizer.applyChatTemplate(messages: messages)
     }
 
     /// Full prompt for a fresh conversation, with reasoning disabled: the

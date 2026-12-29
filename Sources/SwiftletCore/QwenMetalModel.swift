@@ -212,19 +212,18 @@ public final class QwenMetalModel {
         var qNorm, kNorm: [Float]
     }
 
-    /// Qwen4 gated residual (QwenCPUModel.HyperMix): `down` carries the
-    /// per-stream inject rows after the low-rank ones, except in the final
-    /// mixer.
+    /// Qwen4 gated residual. The per-stream inject rows can either follow
+    /// the low-rank rows in `down` or live in a separate projection.
     struct HyperMixGPU {
         var norm: MTLBuffer
         var down, up: GPULinear
+        var inject: GPULinear?
     }
 
     /// Qwen4 n-gram embedding block (QwenCPUModel.PLEWeights). The table
     /// rows are read on the CPU like an embedding row.
     struct PLEGPU {
-        var hash: NGramHash
-        var tablePrefix: String
+        var table: NGramTable
         var keyProj, valueProj: GPULinear
         var normKey, normQuery, normConv, conv: MTLBuffer
         /// The conv's last (kernel - 1) * dilation normed rows [row][residualWidth].
@@ -658,14 +657,14 @@ public final class QwenMetalModel {
                     kProj: try denseLinear(p + "self_attn.k_proj"),
                     vProj: try denseLinear(p + "self_attn.v_proj"),
                     oProj: try denseLinear(p + "self_attn.o_proj"),
-                    qNorm: try ckpt.tensor(p + "self_attn.q_norm.weight"),
-                    kNorm: try ckpt.tensor(p + "self_attn.k_norm.weight")
+                    qNorm: try ckpt.normWeight(p + "self_attn.q_norm.weight"),
+                    kNorm: try ckpt.normWeight(p + "self_attn.k_norm.weight")
                 )
                 if cfg.indexer != nil {
                     layer.attn!.indexer = IndexerGPU(
                         qkProj: try denseLinear(p + "self_attn.indexer.index_qk_proj"),
-                        qNorm: try ckpt.tensor(p + "self_attn.indexer.q_layernorm.weight"),
-                        kNorm: try ckpt.tensor(p + "self_attn.indexer.k_layernorm.weight")
+                        qNorm: try ckpt.normWeight(p + "self_attn.indexer.q_layernorm.weight"),
+                        kNorm: try ckpt.normWeight(p + "self_attn.indexer.k_layernorm.weight")
                     )
                 }
             }
@@ -749,17 +748,22 @@ public final class QwenMetalModel {
         sBuf = engine.device.makeBuffer(length: o.total * 4, options: opts)
         hBuf = engine.device.makeBuffer(length: cfg.residualWidth * 4, options: opts)
 
-        /// A Qwen4 gated residual; `injects` when its down rows end with the
-        /// per-stream inject rows (every layer mix, not the final mixer).
+        /// Every layer mix injects into the streams. The final mixer doesn't.
         func hyperMix(_ p: String, injects: Bool) throws -> HyperMixGPU {
-            let norm = try ckpt.tensor(p + "hc_norm.weight")
+            let norm = try ckpt.normWeight(p + "hc_norm.weight")
             let down = try denseLinear(p + "input_mix_weight_down")
             let up = try denseLinear(p + "input_mix_weight_up")
             let W = cfg.residualWidth, R = cfg.hcLowRank
-            guard norm.count == W, down.inDim == W, down.outDim == R + (injects ? cfg.hcCount : 0),
+            let inject = try injects && ckpt.contains(p + "block_inject_weight.weight")
+                ? denseLinear(p + "block_inject_weight") : nil
+            if let inject, inject.inDim != W || inject.outDim != cfg.hcCount {
+                throw Checkpoint.Error.badShape(p + "block_inject_weight")
+            }
+            guard norm.count == W, down.inDim == W,
+                  down.outDim == R + (injects && inject == nil ? cfg.hcCount : 0),
                   up.inDim == R, up.outDim == W
             else { throw Checkpoint.Error.badShape(p + "input_mix_weight_down") }
-            return HyperMixGPU(norm: engine.makeBuffer(norm), down: down, up: up)
+            return HyperMixGPU(norm: engine.makeBuffer(norm), down: down, up: up, inject: inject)
         }
         if cfg.isQwen4 {
             finalMixer = try hyperMix("model.hyper_connection_mixer.", injects: false)
@@ -785,13 +789,13 @@ public final class QwenMetalModel {
                     length: n.convStateRows * cfg.residualWidth * 4, options: opts)
                 else { throw RuntimeError.kvCacheAllocationFailed(layer: i, rows: n.convStateRows) }
                 fl.ple = PLEGPU(
-                    hash: NGramHash(config: n, vocabSize: cfg.vocabSize, pleIndex: pleIndex),
-                    tablePrefix: pp + "ple_embedding.ngram_embedding.",
+                    table: try NGramTable(ckpt, prefix: pp + "ple_embedding.ngram_embedding.",
+                                          config: n, vocabSize: cfg.vocabSize, pleIndex: pleIndex),
                     keyProj: try denseLinear(pp + "key_proj"),
                     valueProj: try denseLinear(pp + "value_proj"),
-                    normKey: engine.makeBuffer(try ckpt.tensor(pp + "norm_key.weight")),
-                    normQuery: engine.makeBuffer(try ckpt.tensor(pp + "norm_query.weight")),
-                    normConv: engine.makeBuffer(try ckpt.tensor(pp + "norm_conv.weight")),
+                    normKey: engine.makeBuffer(try ckpt.normWeight(pp + "norm_key.weight")),
+                    normQuery: engine.makeBuffer(try ckpt.normWeight(pp + "norm_query.weight")),
+                    normConv: engine.makeBuffer(try ckpt.normWeight(pp + "norm_conv.weight")),
                     conv: engine.makeBuffer(try ckpt.tensor(pp + "conv1d.weight")),
                     hist: hist
                 )
@@ -2383,6 +2387,10 @@ extension QwenMetalModel {
                           slot: slot, tokens: n)
         barrier(enc)
         try encSlotGemv(enc, mix.down, src: reg.hcNormed, dst: downOff, slot: slot, tokens: n)
+        if let inject = mix.inject {
+            // Write the extra rows in place, keeping both projections quantized.
+            try encSlotGemv(enc, inject, src: reg.hcNormed, dst: downOff + R, slot: slot, tokens: n)
+        }
         barrier(enc)
         enc.setComputePipelineState(try engine.pipeline("hc_gate"))
         struct G { var R: UInt32; var streams: UInt32; var downOff: UInt32; var dstOff: UInt32; var stride: UInt32 }
@@ -2460,8 +2468,7 @@ extension QwenMetalModel {
         return try gapScope(\.gapEmbeddingSeconds) {
             var previous = state.ngramPrevious[li] ?? [Int](repeating: n.eosTokenId, count: n.ngramSize - 1)
             let rows = try tokens.map {
-                try QwenCPUModel.ngramRows(
-                    ckpt, hash: ple.hash, tablePrefix: ple.tablePrefix, token: $0, previous: &previous)
+                try ple.table.embedding(token: $0, previous: &previous)
             }
             state.ngramPrevious[li] = previous
             return rows

@@ -193,6 +193,19 @@ swift build -c release
 
 The same command also repacks raw MLX checkpoints
 (`--from-hf mlx-community/...` or `--source /path/to/checkpoint`).
+For Qwen3.8-Flash-Next (180B, Qwen4 family), use the source build above
+and allow 115 GB of free SSD space. The repacker streams the 4-bit
+checkpoint directly into the container.
+
+```bash
+.build/release/swiftlet info qwen3.8-flash-next
+.build/release/swiftlet-repack \
+  --from-hf mlx-community/Qwen3.8-Flash-Next-4bit \
+  --output ~/models/qwen3.8-flash-next.qpack
+.build/release/swiftlet chat ~/models/qwen3.8-flash-next.qpack \
+  --cache-gb 2 "Why does ice float on water?"
+```
+
 [INSTALL.md](INSTALL.md) walks through every step, including chat clients.
 
 Requirements: Apple Silicon, macOS 14+ or iOS 17+, and free SSD space for the

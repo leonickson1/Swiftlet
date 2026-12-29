@@ -11,8 +11,9 @@ import Foundation
 /// a batch union. That keeps the real 80B validatable on a 24 GB machine.
 ///
 /// Layout note: expects mlx-lm runtime-format weights (as produced by
-/// `mlx_lm convert` or `scripts/gen_fixtures.py`): norm weights already
-/// non-centered, experts stacked into `switch_mlp.*`, conv1d as (C, K, 1).
+/// `mlx_lm convert` or `scripts/gen_fixtures.py`): experts stacked into
+/// `switch_mlp.*`, conv1d as (C, K, 1). For Qwen4, also reads the mlx-vlm
+/// layout with zero-centered norms, split inject weights and n-gram shards.
 public final class QwenCPUModel {
 
     // MARK: - Ops
@@ -98,9 +99,7 @@ public final class QwenCPUModel {
 
     /// Qwen4 n-gram embedding (PLE) block.
     struct PLEWeights {
-        var hash: NGramHash
-        /// Head h's table is `tablePrefix + "\(h)"`, read a row at a time.
-        var tablePrefix: String
+        var table: NGramTable
         var keyProj, valueProj: [Float]
         var normKey, normQuery, normConv: [Float]
         var conv: [Float]           // (residualWidth, K, 1) flattened
@@ -158,28 +157,38 @@ public final class QwenCPUModel {
         embed = try ckpt.moduleWeight("model.embed_tokens")
         if config.isQwen4 {
             finalNorm = []
-            finalMixer = try Self.hyperMix(ckpt, "model.hyper_connection_mixer.", config: config)
+            finalMixer = try Self.hyperMix(ckpt, "model.hyper_connection_mixer.", config: config, injects: false)
         } else {
             finalNorm = try ckpt.tensor("model.norm.weight")
         }
         lmHead = config.tieWordEmbeddings ? embed : try ckpt.moduleWeight("lm_head")
     }
 
-    static func hyperMix(_ ckpt: Checkpoint, _ p: String, config: QwenConfig) throws -> HyperMix {
-        let down = try ckpt.moduleWeight(p + "input_mix_weight_down")
-        let mix = HyperMix(
-            norm: try ckpt.tensor(p + "hc_norm.weight"),
-            down: down,
-            downRows: down.count / config.residualWidth,
-            up: try ckpt.moduleWeight(p + "input_mix_weight_up")
-        )
-        // mlx-lm folds the block inject into the down projection: hcLowRank
-        // rows, then one per stream (the final mixer has none).
-        guard mix.norm.count == config.residualWidth,
-              mix.downRows == config.hcLowRank || mix.downRows == config.hcLowRank + config.hcCount,
-              mix.up.count == config.residualWidth * config.hcLowRank
-        else { throw Checkpoint.Error.badShape(p + "input_mix_weight_down") }
-        return mix
+    static func hyperMix(
+        _ ckpt: Checkpoint, _ p: String, config: QwenConfig, injects: Bool = true
+    ) throws -> HyperMix {
+        let W = config.residualWidth, R = config.hcLowRank
+        func projection(_ name: String, rows: Int, columns: Int) throws -> [Float] {
+            // Packing changes the last dimension only. Check the row count
+            // before flattening so a transposed matrix cannot pass by size.
+            let shape = try ckpt.shape(p + name + ".weight")
+            guard shape.count == 2, shape[0] == rows else { throw Checkpoint.Error.badShape(p + name) }
+            let values = try ckpt.moduleWeight(p + name)
+            guard values.count == rows * columns else { throw Checkpoint.Error.badShape(p + name) }
+            return values
+        }
+        // mlx-lm appends the inject rows to the low-rank projection. The
+        // mlx-vlm checkpoint stores them in a separate linear module.
+        let separate = injects && ckpt.contains(p + "block_inject_weight.weight")
+        let rows = R + (injects ? config.hcCount : 0)
+        var down = try projection("input_mix_weight_down", rows: separate ? R : rows, columns: W)
+        if separate {
+            down += try projection("block_inject_weight", rows: config.hcCount, columns: W)
+        }
+        let norm = try ckpt.normWeight(p + "hc_norm.weight")
+        guard norm.count == W else { throw Checkpoint.Error.badShape(p + "hc_norm.weight") }
+        return HyperMix(norm: norm, down: down, downRows: rows,
+                        up: try projection("input_mix_weight_up", rows: W, columns: R))
     }
 
     func layerWeights(_ i: Int) throws -> LayerWeights {
@@ -225,14 +234,14 @@ public final class QwenCPUModel {
                 kProj: try ckpt.moduleWeight(p + "self_attn.k_proj"),
                 vProj: try ckpt.moduleWeight(p + "self_attn.v_proj"),
                 oProj: try ckpt.moduleWeight(p + "self_attn.o_proj"),
-                qNorm: try ckpt.tensor(p + "self_attn.q_norm.weight"),
-                kNorm: try ckpt.tensor(p + "self_attn.k_norm.weight")
+                qNorm: try ckpt.normWeight(p + "self_attn.q_norm.weight"),
+                kNorm: try ckpt.normWeight(p + "self_attn.k_norm.weight")
             )
             if config.indexer != nil {
                 layer.attn?.indexer = IndexerWeights(
                     qkProj: try ckpt.moduleWeight(p + "self_attn.indexer.index_qk_proj"),
-                    qNorm: try ckpt.tensor(p + "self_attn.indexer.q_layernorm.weight"),
-                    kNorm: try ckpt.tensor(p + "self_attn.indexer.k_layernorm.weight")
+                    qNorm: try ckpt.normWeight(p + "self_attn.indexer.q_layernorm.weight"),
+                    kNorm: try ckpt.normWeight(p + "self_attn.indexer.k_layernorm.weight")
                 )
             }
         }
@@ -241,13 +250,13 @@ public final class QwenCPUModel {
             layer.mlpMix = try Self.hyperMix(ckpt, p + "mlp_hyper_connection.", config: config)
             if let n = config.ngram, let pleIndex = n.layers.firstIndex(of: i) {
                 layer.ple = PLEWeights(
-                    hash: NGramHash(config: n, vocabSize: config.vocabSize, pleIndex: pleIndex),
-                    tablePrefix: p + "ple.ple_embedding.ngram_embedding.",
+                    table: try NGramTable(ckpt, prefix: p + "ple.ple_embedding.ngram_embedding.",
+                                          config: n, vocabSize: config.vocabSize, pleIndex: pleIndex),
                     keyProj: try ckpt.moduleWeight(p + "ple.key_proj"),
                     valueProj: try ckpt.moduleWeight(p + "ple.value_proj"),
-                    normKey: try ckpt.tensor(p + "ple.norm_key.weight"),
-                    normQuery: try ckpt.tensor(p + "ple.norm_query.weight"),
-                    normConv: try ckpt.tensor(p + "ple.norm_conv.weight"),
+                    normKey: try ckpt.normWeight(p + "ple.norm_key.weight"),
+                    normQuery: try ckpt.normWeight(p + "ple.norm_query.weight"),
+                    normConv: try ckpt.normWeight(p + "ple.norm_conv.weight"),
                     conv: try ckpt.tensor(p + "ple.conv1d.weight")
                 )
             }
@@ -497,24 +506,6 @@ public final class QwenCPUModel {
         }
     }
 
-    /// One token's concatenated n-gram rows [embedDim], advancing the history.
-    /// Read from the checkpoint like an embedding row; the Metal path shares it.
-    static func ngramRows(
-        _ ckpt: Checkpoint, hash: NGramHash, tablePrefix: String, token: Int, previous: inout [Int]
-    ) throws -> [Float] {
-        let rows = hash.rows(previous: previous, token: token)
-        previous = hash.advance(previous: previous, with: [token])
-        var out: [Float] = []
-        for (head, row) in rows.enumerated() {
-            out += try ckpt.moduleWeightSlice(tablePrefix + "\(head)", rowRange: row..<row + 1)
-        }
-        return out
-    }
-
-    func ngramRows(_ token: Int, previous: inout [Int], w: PLEWeights) throws -> [Float] {
-        try Self.ngramRows(ckpt, hash: w.hash, tablePrefix: w.tablePrefix, token: token, previous: &previous)
-    }
-
     /// Qwen4 PLE block (reference `PLELayer`): the n-gram rows give one key
     /// per stream and a shared value; each stream's normed state scores its
     /// key, the sign-preserving square root of that score gates the value
@@ -532,7 +523,7 @@ public final class QwenCPUModel {
             ?? [Int](repeating: n.eosTokenId, count: n.ngramSize - 1)
         var emb = [Float](repeating: 0, count: S * E)
         for s in 0..<S {
-            let rows = try ngramRows(tokens[s], previous: &previous, w: w)
+            let rows = try w.table.embedding(token: tokens[s], previous: &previous)
             for i in 0..<E { emb[s * E + i] = rows[i] }
         }
         state.ngramPrevious[layerIndex] = previous

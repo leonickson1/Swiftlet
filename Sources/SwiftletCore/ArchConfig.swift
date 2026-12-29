@@ -11,6 +11,7 @@ public struct ArchConfig: Sendable, Equatable {
     public enum Family: String, Sendable {
         case qwen3Next = "qwen3_next"
         case qwen3_5Moe = "qwen3_5_moe"
+        /// Includes Qwen3.8-Flash-Next (qwen4_exp).
         case qwen4Moe = "qwen4_moe"
     }
 
@@ -218,10 +219,44 @@ public struct ArchConfig: Sendable, Equatable {
         )
     )
 
+    /// mlx-community/Qwen3.8-Flash-Next-4bit, config.json (text_config).
+    public static let qwen3_8FlashNext = ArchConfig(
+        family: .qwen4Moe,
+        name: "Qwen3.8-Flash-Next-4bit",
+        repackSource: "mlx-community/Qwen3.8-Flash-Next-4bit",
+        hiddenSize: 2560,
+        layerCount: 48,
+        fullAttentionInterval: 4,
+        vocabSize: 248_320,
+        tieWordEmbeddings: false,
+        rmsNormEps: 1e-6,
+        attnHeads: 24,
+        kvHeads: 2,
+        headDim: 256,
+        partialRotaryFactor: 0.25,
+        ropeTheta: 10_000_000,
+        maxPositionEmbeddings: 262_144,
+        linearVHeads: 48,
+        linearKHeads: 16,
+        linearKHeadDim: 128,
+        linearVHeadDim: 128,
+        convKernelSize: 4,
+        expertCount: 512,
+        expertTopK: 10,
+        moeIntermediateSize: 640,
+        sharedExpertIntermediateSize: 640,
+        normTopKProb: true,
+        ngram: .init(
+            layers: [1], ngramSize: 3, headsPerNgram: 8, vocabSizeBase: 20_000_000,
+            embedDim: 2560, convKernelSize: 4, seed: 1234, eosTokenId: 248_044
+        )
+    )
+
     public static let known: [String: ArchConfig] = [
         "qwen3-next-80b": .qwen3Next80B,
         "qwen3.5-397b": .qwen3_5_397B,
         "qwen3.6-35b": .qwen3_6_35B,
+        "qwen3.8-flash-next": .qwen3_8FlashNext,
         "qwen4-35b": .qwen4_35B,
     ]
 }
@@ -234,7 +269,7 @@ extension ArchConfig {
             family = .qwen3Next
         } else if q.modelType.hasPrefix("qwen3_5") || q.modelType.hasPrefix("qwen3_6") {
             family = .qwen3_5Moe
-        } else if q.modelType.hasPrefix("qwen4_moe") {
+        } else if q.modelType.hasPrefix("qwen4_moe") || q.modelType.hasPrefix("qwen4_exp") {
             family = .qwen4Moe
         } else {
             throw QwenConfig.Error.unsupportedModelType(q.modelType)

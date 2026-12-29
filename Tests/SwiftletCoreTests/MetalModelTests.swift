@@ -428,17 +428,25 @@ import Testing
         try Self.compare("tiny-model-q35", baseline: Self.q35Baseline)
     }
 
+    @Test func gpuMatchesMLXOnQwen4Tiny() throws {
+        try checkQwen4Tiny(Self.fixturesDir.appendingPathComponent("tiny-model-qwen4"))
+    }
+
+    @Test func gpuMatchesMLXOnFlashNextTiny() throws {
+        try FlashNextTests.withTinyModel(split: true, checkQwen4Tiny)
+    }
+
     /// Qwen4 on the GPU against the mlx-lm fixture's logits at every
     /// position, one token at a time through the whole prompt: the streams,
     /// the n-gram block (an EOS inside the prompt), and sparse attention once
     /// the indexer budget is passed. Then multi-token prompt calls in
     /// 7-token chunks, dense and then into the sparse queries, continued one
     /// token at a time.
-    @Test func gpuMatchesMLXOnQwen4Tiny() throws {
+    private func checkQwen4Tiny(_ dir: URL) throws {
         let fixtures = try SafetensorsFile(url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
         let tokens = try fixtures.ints("input_ids")
         let full = try fixtures.floats("logits")
-        let gpu = try QwenMetalModel(modelDir: Self.fixturesDir.appendingPathComponent("tiny-model-qwen4"))
+        let gpu = try QwenMetalModel(modelDir: dir)
         let V = gpu.config.vocabSize
         #expect(!gpu.sparseAttention(position: 15))
         #expect(gpu.sparseAttention(position: tokens.count - 1))
