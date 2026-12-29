@@ -490,6 +490,11 @@ comes from Xcode and the dialog stops. If you are blocked before that,
 Rerun the identical `swiftlet-repack` command. It resumes rather than starting
 over.
 
+**`install failed: needs ... GiB more`**
+The disk that holds `--output` has no room for the rest of the container. Free
+some space or choose another disk, then rerun the command. If you know it will
+fit, add `--skip-space-check`.
+
 **Generation is slow to produce the first token on a long prompt**
 That is prefill. Since v0.1.0 prompts are processed in chunks of up to 512
 tokens with batched kernels, about 65 to 70 tokens per second for the 35B on an
