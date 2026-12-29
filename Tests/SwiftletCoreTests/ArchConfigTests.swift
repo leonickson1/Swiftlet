@@ -65,4 +65,22 @@ import Testing
         let perTokenGiB = Double(c.expertBlobBytesInt4G64 * c.routedFetchesPerToken) / Double(1 << 30)
         #expect(perTokenGiB > 3.8 && perTokenGiB < 4.1)
     }
+
+    @Test func qwen4_35BLayout() throws {
+        let c = try #require(ArchConfig.known["qwen4-35b"])
+        #expect(c == .qwen4_35B)
+        #expect(c.family == .qwen4Moe)
+        #expect(c.repackSource == "Leonickson/Qwen4-35B-A3B-qpack")
+        #expect(c.maxPositionEmbeddings == 1_048_576)
+        #expect(c.linearLayerCount == 30 && c.fullAttentionLayerCount == 10)
+        #expect(c.routedExpertTotal == 10_240 && c.routedFetchesPerToken == 320)
+        #expect(c.expertBlobBytesInt4G64 == 1_769_472)
+        #expect(c.kvBytesPerToken == 20_480)
+        #expect(c.ngram == NGramHashTests.qwen4)
+        let table = try #require(c.ngramBudgetInt4G64)
+        // The checkpoint has 160,003,086 rows of 128 weights across 16 heads.
+        #expect(table.bytes == 160_003_086 * 72)
+        #expect(table.rowsPerToken == 16)
+        #expect(ArchConfig.qwen3_6_35B.ngramBudgetInt4G64 == nil)
+    }
 }
