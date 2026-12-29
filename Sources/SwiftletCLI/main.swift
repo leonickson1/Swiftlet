@@ -142,8 +142,16 @@ private func gpuTimingSummary(
         : "n/a/\(untimed)cb"
 }
 
-func runInfo(_ modelKey: String) {
-    guard let cfg = ArchConfig.known[modelKey] else {
+func runInfo(_ modelKey: String) throws {
+    let cfg: ArchConfig
+    var isDirectory: ObjCBool = false
+    if FileManager.default.fileExists(atPath: modelKey, isDirectory: &isDirectory), isDirectory.boolValue {
+        let dir = URL(fileURLWithPath: modelKey, isDirectory: true)
+        let q = try QwenConfig(url: dir.appendingPathComponent("config.json"))
+        cfg = try ArchConfig(qwenConfig: q, name: dir.lastPathComponent, repackSource: modelKey)
+    } else if let preset = ArchConfig.known[modelKey] {
+        cfg = preset
+    } else {
         print("unknown model \(modelKey); known: \(ArchConfig.known.keys.sorted().joined(separator: ", "))")
         exit(1)
     }
@@ -521,7 +529,10 @@ switch command {
 case "--version":
     print("swiftlet \(SwiftletVersion.string)")
 case "info" where args.count >= 3:
-    runInfo(args[2])
+    do { try runInfo(args[2]) } catch {
+        FileHandle.standardError.write(Data("info failed: \(error)\n".utf8))
+        exit(1)
+    }
 case "verify" where args.count >= 4:
     do { try runVerify(modelDir: args[2], fixturesPath: args[3]) } catch {
         FileHandle.standardError.write(Data("verify failed: \(error)\n".utf8))
@@ -599,7 +610,7 @@ case "chat" where args.count >= 3:
 default:
     let usage = [
         "usage:",
-        "  swiftlet info <model>            model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
+        "  swiftlet info <model|model-dir>  model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
         "  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture",
         "  swiftlet sysinfo                 machine details for benchmark reports",
         "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",

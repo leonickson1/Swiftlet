@@ -225,3 +225,48 @@ public struct ArchConfig: Sendable, Equatable {
         "qwen4-35b": .qwen4_35B,
     ]
 }
+
+extension ArchConfig {
+    /// Use the dimensions and defaults already resolved by the checkpoint loader.
+    public init(qwenConfig q: QwenConfig, name: String, repackSource: String) throws {
+        let family: Family
+        if q.modelType.hasPrefix("qwen3_next") {
+            family = .qwen3Next
+        } else if q.modelType.hasPrefix("qwen3_5") || q.modelType.hasPrefix("qwen3_6") {
+            family = .qwen3_5Moe
+        } else if q.modelType.hasPrefix("qwen4_moe") {
+            family = .qwen4Moe
+        } else {
+            throw QwenConfig.Error.unsupportedModelType(q.modelType)
+        }
+
+        self.init(
+            family: family,
+            name: name,
+            repackSource: repackSource,
+            hiddenSize: q.hiddenSize,
+            layerCount: q.numHiddenLayers,
+            fullAttentionInterval: q.fullAttentionInterval,
+            vocabSize: q.vocabSize,
+            tieWordEmbeddings: q.tieWordEmbeddings,
+            rmsNormEps: q.rmsNormEps,
+            attnHeads: q.numAttentionHeads,
+            kvHeads: q.numKeyValueHeads,
+            headDim: q.headDim,
+            partialRotaryFactor: q.partialRotaryFactor,
+            ropeTheta: q.ropeTheta,
+            maxPositionEmbeddings: q.maxPositionEmbeddings,
+            linearVHeads: q.linearNumValueHeads,
+            linearKHeads: q.linearNumKeyHeads,
+            linearKHeadDim: q.linearKeyHeadDim,
+            linearVHeadDim: q.linearValueHeadDim,
+            convKernelSize: q.linearConvKernelDim,
+            expertCount: q.numExperts,
+            expertTopK: q.numExpertsPerTok,
+            moeIntermediateSize: q.moeIntermediateSize,
+            sharedExpertIntermediateSize: q.sharedExpertIntermediateSize,
+            normTopKProb: q.normTopkProb,
+            ngram: q.ngram
+        )
+    }
+}
