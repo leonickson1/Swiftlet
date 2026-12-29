@@ -521,7 +521,7 @@ case "info" where args.count >= 3:
     runInfo(args[2])
 case "verify" where args.count >= 4:
     do { try runVerify(modelDir: args[2], fixturesPath: args[3]) } catch {
-        print("verify failed: \(error)")
+        FileHandle.standardError.write(Data("verify failed: \(error)\n".utf8))
         exit(1)
     }
 case "sysinfo":
@@ -547,7 +547,7 @@ case "dump-tensor" where args.count >= 5:
         )
         print("wrote \(path) shape \(logicalShape) (\(w.count) floats)")
     } catch {
-        print("dump failed: \(error)")
+        FileHandle.standardError.write(Data("dump failed: \(error)\n".utf8))
         exit(1)
     }
 case "generate" where args.count >= 3 && flagValue(args, "--prompts-file") != nil:
@@ -559,7 +559,7 @@ case "generate" where args.count >= 3 && flagValue(args, "--prompts-file") != ni
             answersPath: flagValue(args, "--answers"),
             tracePath: flagValue(args, "--trace-steps"))
     } catch {
-        print("generate failed: \(error)")
+        FileHandle.standardError.write(Data("generate failed: \(error)\n".utf8))
         exit(1)
     }
 case "generate" where args.count >= 3:
@@ -572,7 +572,7 @@ case "generate" where args.count >= 3:
             rawIds: flagValue(args, "--ids").map { $0.split(separator: ",").compactMap { Int($0) } }
         )
     } catch {
-        print("generate failed: \(error)")
+        FileHandle.standardError.write(Data("generate failed: \(error)\n".utf8))
         exit(1)
     }
 case "chat" where args.count >= 3:
@@ -590,7 +590,7 @@ case "chat" where args.count >= 3:
         FileHandle.standardError.write(Data("\(error)\n".utf8))
         exit(2)
     } catch {
-        print("chat failed: \(error)")
+        FileHandle.standardError.write(Data("chat failed: \(error)\n".utf8))
         exit(1)
     }
 default:
