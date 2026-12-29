@@ -156,6 +156,12 @@ if cliArgs.contains("--help") || cliArgs.contains("-h") {
     print(usage)
     exit(0)
 }
+do {
+    try validateServerFlags(cliArgs.dropFirst())
+} catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8))
+    exit(2)
+}
 guard let modelPath = flag("--model") else {
     FileHandle.standardError.write(Data("\(usage)\n".utf8))
     exit(2)
