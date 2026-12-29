@@ -174,7 +174,12 @@ public struct QwenConfig: Sendable {
         // Absent or non-object config.json is refused by name (the same
         // decision Checkpoint makes), not read as an empty config whose first
         // missing field then gets the blame.
-        let top = try Checkpoint.readConfig(inDirectory: url.deletingLastPathComponent())
+        try self.init(config: Checkpoint.readConfig(inDirectory: url.deletingLastPathComponent()))
+    }
+
+    /// The same from a `config.json` already in memory: the streaming
+    /// installer plans from it before it writes anything.
+    init(config top: [String: Any]) throws {
         // Multimodal checkpoints nest the text model under text_config.
         let text = (top["text_config"] as? [String: Any]) ?? top
         let isNested = top["text_config"] != nil

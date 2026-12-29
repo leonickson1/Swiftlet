@@ -12,6 +12,7 @@ public struct SafetensorsFile {
     private let data: Data
     private let dataStart: Int
     public private(set) var tensors: [String: TensorInfo] = [:]
+    var byteCount: Int { data.count }
 
     public enum Error: Swift.Error, CustomStringConvertible {
         case malformedHeader(String)

@@ -23,6 +23,7 @@ let usage = """
       swiftlet-repack --source <mlx-checkpoint-dir> --output <dir>.qpack
       swiftlet-repack --from-hf <org/repo> --output <dir>.qpack    (streaming, resumable)
       swiftlet-repack --from-url <base-url> --output <dir>.qpack   (R2/CDN mirror, resumable)
+      --skip-space-check   write even when the disk looks too full for the container
     """
 if args.contains("--help") || args.contains("-h") {
     print(usage)
@@ -33,6 +34,7 @@ guard let output = value("--output") else {
     exit(2)
 }
 
+let skipSpaceCheck = args.contains("--skip-space-check")
 let start = Date()
 do {
     if let repo = value("--from-hf") {
@@ -40,18 +42,21 @@ do {
             source: .huggingFace(repo: repo),
             outputDir: URL(fileURLWithPath: output)
         )
+        installer.skipSpaceCheck = skipSpaceCheck
         try installer.install()
     } else if let base = value("--from-url") {
         let installer = StreamingInstaller(
             source: .baseURL(base),
             outputDir: URL(fileURLWithPath: output)
         )
+        installer.skipSpaceCheck = skipSpaceCheck
         try installer.install()
     } else if let source = value("--source") {
-        let repacker = QpackRepacker(
+        var repacker = QpackRepacker(
             checkpointDir: URL(fileURLWithPath: source),
             outputDir: URL(fileURLWithPath: output)
         )
+        repacker.skipSpaceCheck = skipSpaceCheck
         try repacker.repack()
     } else {
         FileHandle.standardError.write(Data("need --source, --from-hf, or --from-url\n\(usage)\n".utf8))

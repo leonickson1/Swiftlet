@@ -375,6 +375,9 @@ public final class Checkpoint {
 
     public var tensorNames: [String] { Array(tensorToFile.keys) }
 
+    /// Size of the shards on disk, headers included.
+    var byteCount: Int { files.reduce(0) { $0 + $1.byteCount } }
+
     /// Raw stored bytes + info, no conversion (for repacking).
     public func rawTensor(_ name: String) throws -> (info: SafetensorsFile.TensorInfo, bytes: Data) {
         let r = resolve(name)

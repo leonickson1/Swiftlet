@@ -103,6 +103,9 @@ public final class StreamingInstaller {
     /// Cumulative bytes written this run (direct-download path), reported
     /// about every 8 MB — drive UI progress from this, not from log lines.
     public var onBytes: ((Int) -> Void)?
+    /// Installs even when the output volume looks too small.
+    public var skipSpaceCheck = false
+    var freeSpace = Qpack.freeSpace(for:)
 
     private let progressLock = NSLock()
     private var bytesThisRun = 0
@@ -151,16 +154,7 @@ public final class StreamingInstaller {
         // only thing this installer writes into is an empty directory or an
         // interrupted install of its own, which the sidecar identifies.
         try Qpack.checkOutputDirectory(outputDir, resumable: true)
-        try fm.createDirectory(at: outputDir.appendingPathComponent("packed_experts"), withIntermediateDirectories: true)
-        // The sidecar goes down first and comes up last: from here until the
-        // manifest is written the directory is an install in progress, and a
-        // re-run resumes through it (per-shard byte cursors on the repacking
-        // path, per-file sizes on the direct-download path). A re-run must
-        // not reset the cursors already recorded.
         let progressURL = outputDir.appendingPathComponent(Qpack.installProgressSidecar)
-        if !fm.fileExists(atPath: progressURL.path) {
-            try Data("{}".utf8).write(to: progressURL)
-        }
 
         // Already-packed container repo (our published .qpack repos): download
         // the files directly instead of repacking. Detected by manifest.json.
@@ -168,6 +162,7 @@ public final class StreamingInstaller {
            let manifest = try? JSONDecoder().decode(Qpack.Manifest.self, from: mData),
            manifest.magic == "QPACK" {
             log("packed container repo detected — direct download")
+            try claimOutputDirectory(for: manifest.files)
             // SHA-256 of every file, published next to the container as
             // hashes.json. Present on our mirrors; if a source lacks it we
             // fall back to the manifest's byte-size check with a warning.
@@ -224,14 +219,7 @@ public final class StreamingInstaller {
         // Same for the family: a checkpoint of another model_type is refused
         // here, by name, before anything is written into the output directory.
         _ = try QwenConfig.modelType(fromConfig: configObject)
-        try configData.write(to: outputDir.appendingPathComponent("config.json"))
-        for aux in ["tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
-                    "chat_template.jinja", "generation_config.json", "special_tokens_map.json", "added_tokens.json"] {
-            if let d = try source.smallFile(aux) {
-                try d.write(to: outputDir.appendingPathComponent(aux))
-            }
-        }
-        let config = try QwenConfig(url: outputDir.appendingPathComponent("config.json"))
+        let config = try QwenConfig(config: configObject)
 
         // 2. Shard list + headers.
         var shardNames: [String] = []
@@ -343,8 +331,21 @@ public final class StreamingInstaller {
         }
         let denseHeaderData = try JSONSerialization.data(withJSONObject: denseHeader)
         let denseDataStart = 8 + denseHeaderData.count
+        var files: [String: Int] = ["model.safetensors": denseDataStart + denseOffset]
+        for l in 0..<config.numHiddenLayers {
+            files[String(format: "packed_experts/layer_%02d.bin", l)] = stride * config.numExperts
+        }
 
-        // 4. Open output files.
+        // 4. Every size is known: claim the directory, write the small files,
+        // open the output files.
+        try claimOutputDirectory(for: files)
+        try configData.write(to: outputDir.appendingPathComponent("config.json"))
+        for aux in ["tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+                    "chat_template.jinja", "generation_config.json", "special_tokens_map.json", "added_tokens.json"] {
+            if let d = try source.smallFile(aux) {
+                try d.write(to: outputDir.appendingPathComponent(aux))
+            }
+        }
         let denseURL = outputDir.appendingPathComponent("model.safetensors")
         let denseFd = open(denseURL.path, O_RDWR | O_CREAT, 0o644)
         guard denseFd >= 0 else { throw Error.ioError("dense file") }
@@ -426,10 +427,6 @@ public final class StreamingInstaller {
         )
         try JSONEncoder.sorted.encode(layout)
             .write(to: outputDir.appendingPathComponent("packed_experts/layout.json"))
-        var files: [String: Int] = ["model.safetensors": denseDataStart + denseOffset]
-        for l in 0..<config.numHiddenLayers {
-            files[String(format: "packed_experts/layer_%02d.bin", l)] = stride * config.numExperts
-        }
         let manifest = Qpack.Manifest(
             magic: "QPACK", version: Qpack.manifestVersion,
             modelName: config.modelType,
@@ -445,6 +442,40 @@ public final class StreamingInstaller {
         try JSONEncoder.sorted.encode(manifest).write(to: outputDir.appendingPathComponent("manifest.json"))
         try? fm.removeItem(at: progressURL)
         log("container complete at \(outputDir.path)")
+    }
+
+    /// Refuses when the volume has no room for what is still missing of
+    /// `files` (container path to size), then marks the output directory as an
+    /// install in progress. Nothing is written before this, so a refused
+    /// install leaves nothing behind.
+    private func claimOutputDirectory(for files: [String: Int]) throws {
+        let fm = FileManager.default
+        if !skipSpaceCheck, let space = freeSpace(outputDir) {
+            var needed = 0, resumed = 0
+            for (file, size) in files where size > 0 {
+                // Allocated, not logical size: the repacking path gives its
+                // files their full length before it fills them.
+                let onDisk = try? outputDir.appendingPathComponent(file)
+                    .resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
+                resumed += min(size, onDisk ?? 0)
+                // A damaged manifest can list sizes that do not add up to an Int.
+                let (sum, overflow) = needed.addingReportingOverflow(size)
+                needed = overflow ? .max : sum
+            }
+            if let refusal = Qpack.spaceShortfall(needed: needed, resumed: resumed, free: space.bytes, path: space.path) {
+                throw refusal
+            }
+        }
+        try fm.createDirectory(at: outputDir.appendingPathComponent("packed_experts"), withIntermediateDirectories: true)
+        // The sidecar goes down first and comes up last: from here until the
+        // manifest is written the directory is an install in progress, and a
+        // re-run resumes through it (per-shard byte cursors on the repacking
+        // path, per-file sizes on the direct-download path). A re-run must
+        // not reset the cursors already recorded.
+        let progressURL = outputDir.appendingPathComponent(Qpack.installProgressSidecar)
+        if !fm.fileExists(atPath: progressURL.path) {
+            try Data("{}".utf8).write(to: progressURL)
+        }
     }
 
     // MARK: Routing
