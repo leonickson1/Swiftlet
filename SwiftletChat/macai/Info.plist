@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ATSApplicationFontsPath</key>
+	<string>fonts</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Swiftlet Chat lets you attach photos from your library to chats.</string>
+	<key>NSUserNotificationUsageDescription</key>
+	<string>Swiftlet Chat tells you when a reply finishes while the window is in the background.</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>FiraCode-VF.ttf</string>
+	</array>
+</dict>
+</plist>

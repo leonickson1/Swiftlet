@@ -122,6 +122,18 @@ swiftlet-repack \
 swiftlet chat ~/models/qwen3.6-35b.qpack "What is the capital of Spain?"
 ```
 
+Or chat in the Mac app. [Swiftlet Chat](SwiftletChat/) starts the server with
+the model you pick and keeps your chats on your Mac; the cask installs the
+formula with it, and `brew upgrade` updates both:
+
+```bash
+brew install --cask leonickson1/tap/swiftlet-chat
+```
+
+<p align="center">
+  <img src="docs/images/swiftlet-chat.png" alt="Swiftlet Chat answering a question with Qwen3-Next-80B on a Mac" width="760">
+</p>
+
 Or without Homebrew:
 
 ```bash
@@ -258,7 +270,7 @@ Loading every weight would take 41.8 GiB, more than the 24 GB Mac has.*
 fixed-size recurrent state, so there is no growing KV cache for those layers
 at any context length.
 
-## Four ways to use it
+## Five ways to use it
 
 Swiftlet is a library first:
 
@@ -278,7 +290,11 @@ Swiftlet is a library first:
    4 `config` (`config.json` refused by name), 5 `resource` (cache budget,
    KV allocation or port), 6 `backend` (no Metal device, kernels); 2 is a
    usage error.
-4. **An iPhone app.** The open-source app
+4. **A Mac chat app.** [Swiftlet Chat](SwiftletChat/) picks a model folder,
+   starts `swiftlet-server` with it, and stops it when you quit. It is a
+   modified version of [macai](https://github.com/Renset/macai).
+   `brew install --cask leonickson1/tap/swiftlet-chat`
+5. **An iPhone app.** The open-source app
    [leonickson1/localLLM](https://github.com/leonickson1/localLLM) embeds
    SwiftletCore.
 
@@ -338,6 +354,8 @@ gated attention and MoE forward pass and its Metal kernels, the `.qpack`
 container and repacker, the CPU reference, the chat session layer, and the
 iPhone integration) is written here against mlx-lm references.
 [colibrì](https://github.com/JustVugg/colibri) informed the caching ideas.
+Swiftlet Chat is built on [macai](https://github.com/Renset/macai) by Renat
+Notfullin.
 Swiftlet was built with [Claude Code](https://claude.com/claude-code).
 
 ## License

@@ -12,16 +12,19 @@ model in memory and streams the routed expert weights from the SSD as they are
 needed. That is why an 80B model whose weights are 42 GB on disk runs in about
 4.3 GB of RAM.
 
-There are four ways to use it once it is built:
+There are five ways to use it once it is built:
 
 1. The command line, with `swiftlet chat` and `swiftlet generate`.
 2. A local OpenAI-compatible HTTP server, `swiftlet-server`, which any tool that
    speaks the OpenAI API can point at.
 3. As a Swift package inside your own macOS or iOS app.
-4. On iPhone, by building the open-source app
+4. The Mac chat app, [Swiftlet Chat](SwiftletChat/), which runs the server for
+   you (`brew install --cask leonickson1/tap/swiftlet-chat`).
+5. On iPhone, by building the open-source app
    [leonickson1/localLLM](https://github.com/leonickson1/localLLM) yourself.
 
-This guide covers 1 and 2.
+This guide covers 1 and 2. [SwiftletChat/README.md](SwiftletChat/README.md)
+covers the app.
 
 ## Before you start
 
