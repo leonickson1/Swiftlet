@@ -118,6 +118,7 @@ import Testing
         options.temperature = temperature
         options.noRepeatNGram = 0
         options.minNew = 2
+        options.earlyStopProbability = nil
 
         let output = try await collect(session.streamChat(
             messages: [["role": "user", "content": "hi"]],
@@ -128,6 +129,87 @@ import Testing
         // Token 2 allows EOS (66 > 65) and stops cleanly.
         #expect(output == "AA")
         #expect(session.lastMetrics.finishReason == .stop)
+    }
+
+    /// A session over the tiny model whose EOS is token 66 ("B"), returning
+    /// the same logits at every step, with greedy options and no repetition
+    /// guards so only the EOS gate decides when generation ends.
+    private func eosSession(_ logits: [Float]) throws -> (SwiftletSession, URL) {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftlet-early-stop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(
+            at: Self.fixturesDir.appendingPathComponent("tiny-model/config.json"),
+            to: tempDir.appendingPathComponent("config.json"))
+        try JSONSerialization.data(withJSONObject: ["eos_token_id": [66]])
+            .write(to: tempDir.appendingPathComponent("generation_config.json"))
+        let model = try FixedLogitsModel(modelDir: tempDir, logits: logits)
+        let session = SwiftletSession(
+            testingModel: model,
+            modelDir: tempDir,
+            encodeText: { _ in [10] },
+            decodeTokens: { tokens in
+                String(String.UnicodeScalarView(tokens.compactMap { Unicode.Scalar($0) }))
+            },
+            renderMessages: { _ in [10] })
+        return (session, tempDir)
+    }
+
+    private func tinyLogits(_ values: [Int: Float]) throws -> [Float] {
+        let config = try QwenConfig(url: Self.fixturesDir
+            .appendingPathComponent("tiny-model/config.json"))
+        var logits = [Float](repeating: -.infinity, count: config.vocabSize)
+        for (token, value) in values { logits[token] = value }
+        return logits
+    }
+
+    private var guardlessGreedy: SwiftletSession.GenerationOptions {
+        var options = SwiftletSession.GenerationOptions.greedy
+        options.frequencyPenalty = 0
+        options.noRepeatNGram = 0
+        return options
+    }
+
+    /// A short answer the model is sure of ends before `minNew`: EOS ("B")
+    /// has nearly all the probability, so the reply stops after one token.
+    /// The first token is never EOS, so the reply is not empty.
+    @Test func confidentStopEndsAShortAnswerBeforeMinNew() async throws {
+        let (session, dir) = try eosSession(try tinyLogits([66: 12, 65: 5]))
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let options = guardlessGreedy
+        #expect(options.minNew == 8)
+        let output = try await collect(session.streamChat(
+            messages: [["role": "user", "content": "hi"]], maxNew: 20, options: options))
+        #expect(output == "A")
+        #expect(session.lastMetrics.finishReason == .stop)
+    }
+
+    /// An unsure stop waits for `minNew`. EOS is the top token here but has
+    /// only about 45% of the probability (logits 10, 9.5, 9.5), the shape of
+    /// a curt non-answer, so the reply runs to the minimum and then stops.
+    @Test func unsureStopWaitsForMinNew() async throws {
+        let (session, dir) = try eosSession(try tinyLogits([66: 10, 65: 9.5, 67: 9.5]))
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var options = guardlessGreedy
+        options.minNew = 3
+        let p = session.eosProbability(try tinyLogits([66: 10, 65: 9.5, 67: 9.5]))
+        #expect(abs(p - 0.4519) < 0.001)
+        let output = try await collect(session.streamChat(
+            messages: [["role": "user", "content": "hi"]], maxNew: 20, options: options))
+        #expect(output == "AAA")
+    }
+
+    /// With no early-stop threshold `minNew` is a hard minimum, as the server
+    /// uses it when a client sends `min_tokens`.
+    @Test func minNewIsHardWithoutAnEarlyStopThreshold() async throws {
+        let (session, dir) = try eosSession(try tinyLogits([66: 12, 65: 5]))
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var options = guardlessGreedy
+        options.minNew = 3
+        options.earlyStopProbability = nil
+        let output = try await collect(session.streamChat(
+            messages: [["role": "user", "content": "hi"]], maxNew: 20, options: options))
+        #expect(output == "AAA")
     }
 
     /// Normal n-gram blocking is unchanged when at least one unbanned finite
