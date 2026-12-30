@@ -62,6 +62,8 @@ public final class StreamingInstaller {
         case missingFile(String)
         case badHeader(String)
         case httpError(String, Int)
+        case badContentRange(expected: String, got: String)
+        case rangeNotHonored(range: String, status: Int)
         case ioError(String)
         case hashMismatch(String)
         case cancelled
@@ -72,6 +74,10 @@ public final class StreamingInstaller {
             case .missingFile(let f): return "missing file \(f)"
             case .badHeader(let f): return "unreadable header in \(f)"
             case .httpError(let f, let c): return "network error \(c) on \(f)"
+            case .badContentRange(let expected, let got):
+                return "resume refused: Content-Range \(got); expected \(expected)"
+            case .rangeNotHonored(let range, let status):
+                return "Range \(range) refused: server answered HTTP \(status), expected 206"
             case .ioError(let f): return "could not write \(f)"
             case .hashMismatch(let f): return "integrity check failed for \(f)"
             case .cancelled: return "cancelled"
@@ -97,6 +103,9 @@ public final class StreamingInstaller {
     /// Cumulative bytes written this run (direct-download path), reported
     /// about every 8 MB — drive UI progress from this, not from log lines.
     public var onBytes: ((Int) -> Void)?
+    /// Installs even when the output volume looks too small.
+    public var skipSpaceCheck = false
+    var freeSpace = Qpack.freeSpace(for:)
 
     private let progressLock = NSLock()
     private var bytesThisRun = 0
@@ -145,16 +154,7 @@ public final class StreamingInstaller {
         // only thing this installer writes into is an empty directory or an
         // interrupted install of its own, which the sidecar identifies.
         try Qpack.checkOutputDirectory(outputDir, resumable: true)
-        try fm.createDirectory(at: outputDir.appendingPathComponent("packed_experts"), withIntermediateDirectories: true)
-        // The sidecar goes down first and comes up last: from here until the
-        // manifest is written the directory is an install in progress, and a
-        // re-run resumes through it (per-shard byte cursors on the repacking
-        // path, per-file sizes on the direct-download path). A re-run must
-        // not reset the cursors already recorded.
         let progressURL = outputDir.appendingPathComponent(Qpack.installProgressSidecar)
-        if !fm.fileExists(atPath: progressURL.path) {
-            try Data("{}".utf8).write(to: progressURL)
-        }
 
         // Already-packed container repo (our published .qpack repos): download
         // the files directly instead of repacking. Detected by manifest.json.
@@ -162,6 +162,7 @@ public final class StreamingInstaller {
            let manifest = try? JSONDecoder().decode(Qpack.Manifest.self, from: mData),
            manifest.magic == "QPACK" {
             log("packed container repo detected — direct download")
+            try claimOutputDirectory(for: manifest.files)
             // SHA-256 of every file, published next to the container as
             // hashes.json. Present on our mirrors; if a source lacks it we
             // fall back to the manifest's byte-size check with a warning.
@@ -204,24 +205,26 @@ public final class StreamingInstaller {
         // parsed block is kept: the manifest's expert quantization is resolved
         // from it once the shard headers say which modules are quantized.
         let configObject = (try JSONSerialization.jsonObject(with: configData) as? [String: Any]) ?? [:]
+        // Refuse a checkpoint quantized by Hugging Face / NVIDIA ModelOpt
+        // tooling rather than by mlx-lm now, by name, before anything is
+        // written here and before the shard plan: `config.json`'s
+        // `quantization_config` (top level or under `text_config`), else the
+        // sibling `hf_quant_config.json`, fetched beside `config.json` only
+        // when the config names no quantization at all (one small file, nil
+        // when the source has none). Same decision as Checkpoint's at open.
+        try Checkpoint.checkHFQuantization(config: configObject) {
+            Checkpoint.hfQuantConfig(from: try source.smallFile("hf_quant_config.json"))
+        }
         let quant = try Checkpoint.quantization(fromConfig: configObject)
         // Same for the family: a checkpoint of another model_type is refused
         // here, by name, before anything is written into the output directory.
         _ = try QwenConfig.modelType(fromConfig: configObject)
-        try configData.write(to: outputDir.appendingPathComponent("config.json"))
-        for aux in ["tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
-                    "chat_template.jinja", "generation_config.json", "special_tokens_map.json", "added_tokens.json"] {
-            if let d = try source.smallFile(aux) {
-                try d.write(to: outputDir.appendingPathComponent(aux))
-            }
-        }
-        let config = try QwenConfig(url: outputDir.appendingPathComponent("config.json"))
+        let config = try QwenConfig(config: configObject)
 
         // 2. Shard list + headers.
         var shardNames: [String] = []
-        if let idx = try source.smallFile("model.safetensors.index.json"),
-           let obj = try JSONSerialization.jsonObject(with: idx) as? [String: Any],
-           let weightMap = obj["weight_map"] as? [String: String] {
+        if let idx = try source.smallFile("model.safetensors.index.json") {
+            let weightMap = try Checkpoint.parseShardIndex(data: idx, path: "model.safetensors.index.json")
             shardNames = Array(Set(weightMap.values)).sorted()
         } else {
             shardNames = ["model.safetensors"]
@@ -328,8 +331,21 @@ public final class StreamingInstaller {
         }
         let denseHeaderData = try JSONSerialization.data(withJSONObject: denseHeader)
         let denseDataStart = 8 + denseHeaderData.count
+        var files: [String: Int] = ["model.safetensors": denseDataStart + denseOffset]
+        for l in 0..<config.numHiddenLayers {
+            files[String(format: "packed_experts/layer_%02d.bin", l)] = stride * config.numExperts
+        }
 
-        // 4. Open output files.
+        // 4. Every size is known: claim the directory, write the small files,
+        // open the output files.
+        try claimOutputDirectory(for: files)
+        try configData.write(to: outputDir.appendingPathComponent("config.json"))
+        for aux in ["tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+                    "chat_template.jinja", "generation_config.json", "special_tokens_map.json", "added_tokens.json"] {
+            if let d = try source.smallFile(aux) {
+                try d.write(to: outputDir.appendingPathComponent(aux))
+            }
+        }
         let denseURL = outputDir.appendingPathComponent("model.safetensors")
         let denseFd = open(denseURL.path, O_RDWR | O_CREAT, 0o644)
         guard denseFd >= 0 else { throw Error.ioError("dense file") }
@@ -387,7 +403,7 @@ public final class StreamingInstaller {
             }
             log("\(plan.name): streaming from byte \(done) of \(plan.size)")
             var cursor = done
-            try streamShard(plan.name, from: done) { chunk in
+            try streamShard(plan.name, from: done, expectedSize: plan.size) { chunk in
                 try self.route(chunk: chunk, at: &cursor, plan: plan,
                                denseFd: denseFd, layerFds: layerFds, stride: stride)
                 progress[plan.name] = cursor
@@ -411,10 +427,6 @@ public final class StreamingInstaller {
         )
         try JSONEncoder.sorted.encode(layout)
             .write(to: outputDir.appendingPathComponent("packed_experts/layout.json"))
-        var files: [String: Int] = ["model.safetensors": denseDataStart + denseOffset]
-        for l in 0..<config.numHiddenLayers {
-            files[String(format: "packed_experts/layer_%02d.bin", l)] = stride * config.numExperts
-        }
         let manifest = Qpack.Manifest(
             magic: "QPACK", version: Qpack.manifestVersion,
             modelName: config.modelType,
@@ -430,6 +442,40 @@ public final class StreamingInstaller {
         try JSONEncoder.sorted.encode(manifest).write(to: outputDir.appendingPathComponent("manifest.json"))
         try? fm.removeItem(at: progressURL)
         log("container complete at \(outputDir.path)")
+    }
+
+    /// Refuses when the volume has no room for what is still missing of
+    /// `files` (container path to size), then marks the output directory as an
+    /// install in progress. Nothing is written before this, so a refused
+    /// install leaves nothing behind.
+    private func claimOutputDirectory(for files: [String: Int]) throws {
+        let fm = FileManager.default
+        if !skipSpaceCheck, let space = freeSpace(outputDir) {
+            var needed = 0, resumed = 0
+            for (file, size) in files where size > 0 {
+                // Allocated, not logical size: the repacking path gives its
+                // files their full length before it fills them.
+                let onDisk = try? outputDir.appendingPathComponent(file)
+                    .resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
+                resumed += min(size, onDisk ?? 0)
+                // A damaged manifest can list sizes that do not add up to an Int.
+                let (sum, overflow) = needed.addingReportingOverflow(size)
+                needed = overflow ? .max : sum
+            }
+            if let refusal = Qpack.spaceShortfall(needed: needed, resumed: resumed, free: space.bytes, path: space.path) {
+                throw refusal
+            }
+        }
+        try fm.createDirectory(at: outputDir.appendingPathComponent("packed_experts"), withIntermediateDirectories: true)
+        // The sidecar goes down first and comes up last: from here until the
+        // manifest is written the directory is an install in progress, and a
+        // re-run resumes through it (per-shard byte cursors on the repacking
+        // path, per-file sizes on the direct-download path). A re-run must
+        // not reset the cursors already recorded.
+        let progressURL = outputDir.appendingPathComponent(Qpack.installProgressSidecar)
+        if !fm.fileExists(atPath: progressURL.path) {
+            try Data("{}".utf8).write(to: progressURL)
+        }
     }
 
     // MARK: Routing
@@ -525,7 +571,7 @@ public final class StreamingInstaller {
         var hasher: SHA256? = (expectedHash != nil && resumeFrom == 0) ? SHA256() : nil
         _ = start
         log("\(name): downloading from byte \(cursor) of \(expectedSize)")
-        try streamShard(name, from: cursor) { chunk in
+        try streamShard(name, from: cursor, expectedSize: expectedSize) { chunk in
             let wrote = chunk.withUnsafeBytes { pwrite(fd, $0.baseAddress!, chunk.count, off_t(cursor)) }
             guard wrote == chunk.count else { throw Error.ioError(name) }
             hasher?.update(data: chunk)
@@ -589,27 +635,35 @@ public final class StreamingInstaller {
             return ShardHeader(fileSize: size, dataStart: ds, tensors: f.tensors)
         case .huggingFace, .baseURL:
             guard let first = try ranged(shard, 0..<8) else { throw Error.missingFile(shard) }
-            let headerLen = first.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: 0, as: UInt64.self)) }
-            guard let headerData = try ranged(shard, 8..<(8 + headerLen)) else { throw Error.badHeader(shard) }
-            guard let obj = try JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
-                throw Error.badHeader(shard)
+            let length = first.data.withUnsafeBytes {
+                UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self))
+            }
+            guard let headerLen = Int(exactly: length) else {
+                throw Error.badHeader("\(shard): header length \(length) does not fit Int")
+            }
+            guard headerLen > 0, headerLen <= first.fileSize - 8 else {
+                throw Error.badHeader("\(shard): header length \(length) exceeds the file's \(first.fileSize - 8) remaining bytes or is empty")
+            }
+            let dataStart = 8 + headerLen
+            guard let header = try ranged(shard, 8..<dataStart), header.fileSize == first.fileSize else {
+                throw Error.badHeader("\(shard): header bytes are missing or the file size changed")
+            }
+            guard let obj = try JSONSerialization.jsonObject(with: header.data) as? [String: Any] else {
+                throw Error.badHeader("\(shard): header JSON is not an object")
             }
             var tensors: [String: SafetensorsFile.TensorInfo] = [:]
-            var maxEnd = 0
-            for (name, v) in obj where name != "__metadata__" {
-                guard let e = v as? [String: Any],
-                      let dtype = e["dtype"] as? String,
-                      let shape = e["shape"] as? [Int],
-                      let offs = e["data_offsets"] as? [Int], offs.count == 2
-                else { throw Error.badHeader(shard) }
-                tensors[name] = SafetensorsFile.TensorInfo(dtype: dtype, shape: shape, byteRange: offs[0]..<offs[1])
-                maxEnd = max(maxEnd, offs[1])
+            for (name, value) in obj where name != "__metadata__" {
+                do {
+                    tensors[name] = try SafetensorsFile.tensorInfo(value, name: name, dataSize: first.fileSize - dataStart)
+                } catch SafetensorsFile.Error.malformedHeader(let why) {
+                    throw Error.badHeader("\(shard): \(why)")
+                }
             }
-            return ShardHeader(fileSize: 8 + headerLen + maxEnd, dataStart: 8 + headerLen, tensors: tensors)
+            return ShardHeader(fileSize: first.fileSize, dataStart: dataStart, tensors: tensors)
         }
     }
 
-    private func ranged(_ file: String, _ range: Range<Int>) throws -> Data? {
+    private func ranged(_ file: String, _ range: Range<Int>) throws -> (data: Data, fileSize: Int)? {
         guard let base = source.httpBase else { return nil }
         let url = URL(string: "\(base)/\(file)")!
         var req = URLRequest(url: url)
@@ -617,19 +671,37 @@ public final class StreamingInstaller {
         req.timeoutInterval = 60
         StreamingInstaller.authorize(&req)
         let sem = DispatchSemaphore(value: 0)
-        var result: Data?
+        var result: (data: Data, response: HTTPURLResponse)?
         URLSession.shared.dataTask(with: req) { d, r, _ in
-            let code = (r as? HTTPURLResponse)?.statusCode ?? 0
-            result = (code == 206 || code == 200) ? d : nil
+            if let d, let response = r as? HTTPURLResponse,
+               response.statusCode == 206 || response.statusCode == 200 {
+                result = (d, response)
+            }
             sem.signal()
         }.resume()
         sem.wait()
-        return result
+        guard let result else { return nil }
+        // A partial response's Content-Length is only the range length. The
+        // Content-Range total bounds tensor offsets against the shard itself,
+        // independently of what its untrusted JSON header claims.
+        guard result.response.statusCode == 206,
+              let contentRange = result.response.value(forHTTPHeaderField: "Content-Range") else {
+            throw Error.badHeader("\(file): header range requires HTTP 206 with a Content-Range file size")
+        }
+        let parts = contentRange.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[0] == "bytes \(range.lowerBound)-\(range.upperBound - 1)",
+              let fileSize = Int(parts[1]), fileSize >= range.upperBound,
+              result.data.count == range.count else {
+            throw Error.badHeader("\(file): invalid Content-Range \(contentRange) or header response length \(result.data.count)")
+        }
+        return (result.data, fileSize)
     }
 
     /// Streams shard bytes from `offset`, delivering chunks in order. Retries
     /// transient failures, resuming from the caller-advanced cursor.
-    private func streamShard(_ shard: String, from offset: Int, handler: @escaping (Data) throws -> Void) throws {
+    private func streamShard(_ shard: String, from offset: Int, expectedSize: Int,
+                             handler: @escaping (Data) throws -> Void) throws {
         let guarded: (Data) throws -> Void = { [weak self] chunk in
             if self?.shouldCancel?() == true { throw Error.cancelled }
             try handler(chunk)
@@ -651,7 +723,7 @@ public final class StreamingInstaller {
             while attempt < 8 {
                 let pump = HTTPChunkPump(
                     url: URL(string: "\(source.httpBase!)/\(shard)")!,
-                    fromByte: start
+                    fromByte: start, expectedSize: expectedSize
                 )
                 do {
                     var delivered = 0
@@ -662,6 +734,8 @@ public final class StreamingInstaller {
                     return   // completed
                 } catch {
                     if case Error.cancelled = error { throw error }   // user asked; don't retry
+                    if case Error.badContentRange = error { throw error }
+                    if case Error.rangeNotHonored = error { throw error }
                     lastError = error
                     start += pump.bytesDelivered
                     attempt += 1
@@ -679,15 +753,17 @@ public final class StreamingInstaller {
 final class HTTPChunkPump: NSObject, URLSessionDataDelegate {
     private let url: URL
     private let fromByte: Int
+    private let expectedSize: Int
     private var queue: [Data] = []
     private var finished = false
     private var failure: Error?
     private let lock = NSCondition()
     private(set) var bytesDelivered = 0
 
-    init(url: URL, fromByte: Int) {
+    init(url: URL, fromByte: Int, expectedSize: Int) {
         self.url = url
         self.fromByte = fromByte
+        self.expectedSize = expectedSize
     }
 
     func run(_ handler: (Data) throws -> Void) throws {
@@ -737,23 +813,45 @@ final class HTTPChunkPump: NSObject, URLSessionDataDelegate {
     // a rate-limit or CDN error page (429/503 HTML) gets written straight
     // into the container as if it were weights — silent corruption that only
     // shows up as degraded model output. On resume (fromByte > 0) the server
-    // must honor the Range with a 206: a 200 would restart the file from
-    // byte zero while we append at an offset.
+    // must honor the Range with a 206 and a matching Content-Range: a 200
+    // or a 206 from the wrong offset would append the wrong bytes.
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
         let ok = fromByte > 0 ? code == 206 : (code == 200 || code == 206)
-        if ok {
+        var refusal: Swift.Error?
+        if fromByte > 0 && code == 200 {
+            refusal = StreamingInstaller.Error.rangeNotHonored(range: "bytes=\(fromByte)-", status: code)
+        } else if !ok {
+            refusal = StreamingInstaller.Error.httpError(url.lastPathComponent, code)
+        } else if fromByte > 0 && !acceptsContentRange(http?.value(forHTTPHeaderField: "Content-Range")) {
+            refusal = StreamingInstaller.Error.badContentRange(
+                expected: "bytes \(fromByte)-*/\(expectedSize)",
+                got: http?.value(forHTTPHeaderField: "Content-Range") ?? "absent")
+        }
+        guard let refusal else {
             completionHandler(.allow)
             return
         }
         lock.lock()
-        failure = StreamingInstaller.Error.httpError(url.lastPathComponent, code)
+        failure = refusal
         finished = true
         lock.signal()
         lock.unlock()
         completionHandler(.cancel)
+    }
+
+    private func acceptsContentRange(_ value: String?) -> Bool {
+        guard let value,
+              value.range(of: #"\Abytes [0-9]+-[0-9]+/[0-9]+\z"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil else { return false }
+        let fields = value.split { $0 == " " || $0 == "-" || $0 == "/" }
+        guard fields.count == 4,
+              let start = Int(fields[1]), let end = Int(fields[2]), let total = Int(fields[3])
+        else { return false }
+        return start == fromByte && start <= end && end < total && total == expectedSize
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -765,7 +863,9 @@ final class HTTPChunkPump: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        if let error { failure = error }
+        // Cancelling a refused response also reports NSURLErrorCancelled;
+        // preserve the named protocol error that caused the cancellation.
+        if failure == nil, let error { failure = error }
         finished = true
         lock.signal()
         lock.unlock()

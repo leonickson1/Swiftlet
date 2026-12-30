@@ -182,11 +182,17 @@ import Testing
         }
     }
 
-    @Test func planMatchesMetalRoutingOnQuantizedTiny() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func planMatchesMetalRoutingOnQuantizedTiny() throws {
         try Self.expectPlanMatchesRouting("tiny-model-q4")
     }
 
-    @Test func planMatchesMetalRoutingOnQwen35Tiny() throws {
+    @Test(
+        .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+    )
+    func planMatchesMetalRoutingOnQwen35Tiny() throws {
         try Self.expectPlanMatchesRouting("tiny-model-q35")
     }
 }

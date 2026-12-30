@@ -173,6 +173,49 @@ import Testing
         )
     }
 
+    @Test func toolTurnsReuseOnlyAnExactTemplatePrefix() async throws {
+        let model = try SessionProbeModel(
+            modelDir: Self.fixturesDir.appendingPathComponent("tiny-model"), blockFirstCall: false
+        )
+        let session = SwiftletSession(
+            testingModel: model, modelDir: model.modelDir, encodeText: { _ in [30] },
+            decodeTokens: { _ in "A" }, renderMessages: { _ in [90] },
+            renderTools: { messages, tools in
+                // 65 is the probe's generated token. The template has an
+                // empty assistant text for both functions, but different IDs.
+                let header = tools?.first?["name"] as? String == "forecast" ? 10 : 20
+                if messages.count == 1 { return [header, 11] }
+                let call = messages[1]["argument"] as? String == "here" ? 65 : 66
+                return [header, 11, call, 12, 13]
+            }
+        )
+        func turn(_ name: String, resultFor arg: String? = nil) async throws {
+            var messages: [[String: any Sendable]] = [["role": "user", "content": "weather"]]
+            if let arg {
+                messages.append(["role": "assistant", "content": "", "argument": arg])
+                messages.append(["role": "tool", "content": "sunny"])
+            }
+            let stream = session.streamChat(
+                prompt: .tools(messages: messages, definitions: [["name": name]]),
+                maxNew: 1, options: .greedy
+            )
+            for try await _ in stream {}
+        }
+
+        try await turn("forecast")
+        try await turn("forecast", resultFor: "here")
+        #expect(model.calls[2].tokens == [12, 13])
+        #expect(model.calls[2].stateID == model.calls[0].stateID)
+        try await turn("forecast")
+        try await turn("forecast", resultFor: "elsewhere")
+        #expect(model.calls[6].tokens == [10, 11, 66, 12, 13])
+        try await turn("forecast")
+        try await turn("clock", resultFor: "here")
+        #expect(model.calls[10].tokens == [20, 11, 65, 12, 13])
+        for try await _ in session.streamChat(messages: [["role": "user", "content": "weather"]], maxNew: 1) {}
+        #expect(model.calls[12].tokens == [90])
+    }
+
     /// Issue #9: a token boundary that splits a multi-byte character decodes
     /// to a trailing U+FFFD, which must be held back, never emitted or stored
     /// as printed text (it poisons the prefix check and the EOS gate).
@@ -288,14 +331,15 @@ import Testing
         }
         #expect(model.firstCallEntered)
 
-        let resetStarted = Date()
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        // Timed around the call itself: after the await, this task may first
+        // have to wait for a thread while other suites hold the test pool.
+        let resetSeconds = await withCheckedContinuation { (done: CheckedContinuation<TimeInterval, Never>) in
             DispatchQueue.global().async {
+                let started = Date()
                 session.resetConversation()
-                done.resume()
+                done.resume(returning: Date().timeIntervalSince(started))
             }
         }
-        let resetSeconds = Date().timeIntervalSince(resetStarted)
         #expect(resetSeconds < 1.0, "reset waited \(resetSeconds)s for the interrupted reply")
 
         // A cooperative cancellation ends the stream cleanly; the session reports

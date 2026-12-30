@@ -65,6 +65,9 @@ public enum Qpack {
         /// interrupted (its progress sidecar is still there). Only the
         /// streaming installer can resume it; the repacker refuses.
         case interruptedInstall(String)
+        /// The volume `path` is on has too little free space for what is
+        /// still to be written (issue #114).
+        case insufficientSpace(needed: Int, free: Int, path: String)
 
         public var description: String {
             switch self {
@@ -75,6 +78,9 @@ public enum Qpack {
             case .interruptedInstall(let dir):
                 return "\(dir) holds an interrupted streaming install (\(Qpack.installProgressSidecar)); "
                     + "re-run the same install to resume it, or remove the directory before repacking into it"
+            case .insufficientSpace(let needed, let free, let path):
+                func gib(_ bytes: Int) -> String { String(format: "%.1f GiB", Double(bytes) / Double(1 << 30)) }
+                return "needs \(gib(needed)) more plus 1 GiB to spare, \(gib(free)) free on \(path)"
             case .missingFile(let path):
                 return "qpack container is missing \(path), which its manifest lists"
             case .sizeMismatch(let path, let expected, let actual):
@@ -130,6 +136,36 @@ public enum Qpack {
         }
     }
 
+    /// Space an install or a repack leaves free on the output volume.
+    static let spaceMargin = 1 << 30
+
+    /// Whether a container fits: nil when it does, otherwise the refusal to
+    /// throw. `needed` is the whole container and `resumed` the part of it
+    /// already on disk. With nothing left to write it fits any volume.
+    static func spaceShortfall(needed: Int, resumed: Int, free: Int, path: String) -> Error? {
+        let rest = needed - resumed
+        guard rest > 0, rest > free - spaceMargin else { return nil }
+        return .insufficientSpace(needed: rest, free: free, path: path)
+    }
+
+    /// Free bytes on the volume `dir` is or will be on, read from its nearest
+    /// existing parent, whose path comes with them. The capacity for
+    /// important usage includes what the system can purge; a volume without
+    /// that figure reports 0, and the plain capacity decides. Nil when the
+    /// volume reports neither.
+    static func freeSpace(for dir: URL) -> (path: String, bytes: Int)? {
+        var parent = dir.standardizedFileURL
+        while parent.pathComponents.count > 1, !FileManager.default.fileExists(atPath: parent.path) {
+            parent.deleteLastPathComponent()
+        }
+        let volume = try? parent.resolvingSymlinksInPath().resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let bytes = volume?.volumeAvailableCapacityForImportantUsage, bytes > 0 {
+            return (parent.path, Int(bytes))
+        }
+        return volume?.volumeAvailableCapacity.map { (parent.path, $0) }
+    }
+
     /// Verifies a container's structure from its own manifest and layout,
     /// before any expert byte is read: every file the manifest lists exists at
     /// the recorded size, and every `layer_NN.bin` is exactly
@@ -163,12 +199,30 @@ public enum Qpack {
         }
 
         let layoutRelative = "packed_experts/layout.json"
-        let layout = try JSONDecoder().decode(
-            Layout.self, from: Data(contentsOf: containerDir.appendingPathComponent(layoutRelative)))
+        let layoutURL = containerDir.appendingPathComponent(layoutRelative)
+        guard fm.fileExists(atPath: layoutURL.path) else {
+            throw Error.missingFile(layoutRelative)
+        }
+        let layout = try JSONDecoder().decode(Layout.self, from: Data(contentsOf: layoutURL))
         let (perLayer, overflow) = layout.expertStride.multipliedReportingOverflow(by: layout.expertCount)
-        guard !overflow, perLayer > 0, layout.layerCount > 0 else {
+        guard layout.expertStride > 0, layout.expertCount > 0, layout.layerCount > 0, !overflow else {
             throw Error.layoutMismatch(
                 "\(layout.expertCount) experts × \(layout.expertStride)-byte stride × \(layout.layerCount) layers is not a container")
+        }
+        guard !layout.sections.isEmpty else {
+            throw Error.layoutMismatch("layout lists no expert sections")
+        }
+        guard layout.linearLayers.count == layout.layerCount else {
+            throw Error.layoutMismatch(
+                "linearLayers has \(layout.linearLayers.count) entries; layout promises \(layout.layerCount) layers")
+        }
+        for section in layout.sections {
+            guard section.offset >= 0, section.size > 0,
+                  section.offset <= layout.expertStride,
+                  section.size <= layout.expertStride - section.offset else {
+                throw Error.layoutMismatch(
+                    "section \(section.name) (\(section.offset)..<\(section.offset)+\(section.size)) exceeds expert stride \(layout.expertStride)")
+            }
         }
         for layer in 0..<layout.layerCount {
             let relative = String(format: "packed_experts/layer_%02d.bin", layer)
@@ -216,6 +270,9 @@ public struct QpackRepacker {
     public let checkpointDir: URL
     public let outputDir: URL
     public var log: (String) -> Void = { print($0) }
+    /// Repacks even when the output volume looks too small.
+    public var skipSpaceCheck = false
+    var freeSpace = Qpack.freeSpace(for:)
 
     public init(checkpointDir: URL, outputDir: URL) {
         self.checkpointDir = checkpointDir
@@ -311,6 +368,11 @@ public struct QpackRepacker {
         // file, a finished container its manifest overwritten. The repacker
         // has no resume, so an interrupted streaming install is refused too.
         try Qpack.checkOutputDirectory(outputDir, resumable: false)
+        // The shards are a close upper bound for the container.
+        if !skipSpaceCheck, let space = freeSpace(outputDir),
+           let refusal = Qpack.spaceShortfall(needed: ckpt.byteCount, resumed: 0, free: space.bytes, path: space.path) {
+            throw refusal
+        }
         let expertsDir = outputDir.appendingPathComponent("packed_experts")
         try fm.createDirectory(at: expertsDir, withIntermediateDirectories: true)
 

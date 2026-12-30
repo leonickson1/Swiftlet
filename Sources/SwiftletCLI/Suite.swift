@@ -67,7 +67,7 @@ func loadSuite(_ path: String) throws -> [SuitePrompt] {
 /// `freshPromptIds`: chat template, then the rest of an empty think block
 /// when the template opens one (Qwen3.6), so the model answers directly.
 /// A tokenizer without a chat template (the tiny fixtures) gets plain text.
-func suitePromptIds(_ p: SuitePrompt, tokenizer: Tokenizer?) throws -> [Int] {
+func suitePromptIds(_ p: SuitePrompt, tokenizer: Tokenizer?, modelType: String) throws -> [Int] {
     if let ids = p.ids { return ids }
     guard let tokenizer, let prompt = p.prompt else {
         throw CocoaError(.coderValueNotFound, userInfo: [
@@ -76,7 +76,7 @@ func suitePromptIds(_ p: SuitePrompt, tokenizer: Tokenizer?) throws -> [Int] {
     var messages: [[String: String]] = []
     if let system = p.system { messages.append(["role": "system", "content": system]) }
     messages.append(["role": "user", "content": prompt])
-    guard var ids = try? tokenizer.applyChatTemplate(messages: messages) else {
+    guard var ids = try? SwiftletSession.renderChatTemplate(messages, tokenizer: tokenizer, modelType: modelType) else {
         FileHandle.standardError.write(Data("[\(p.id)] no chat template; encoding the prompt as plain text\n".utf8))
         return tokenizer.encode(text: prompt)
     }
@@ -104,7 +104,7 @@ func runSuite(
     let tokenizer: Tokenizer? = needsTokenizer ? try await AutoTokenizer.from(modelFolder: url) : nil
     let model = try loadInferenceModel(url)
     let metal = model as? QwenMetalModel
-    let eos = eosTokenIDs(url)
+    let eos = TextGenerator.eosTokenIds(modelDir: url)
 
     var tracer: StepTracer?
     if let tracePath {
@@ -136,7 +136,7 @@ func runSuite(
     var totalGenerated = 0
     var totalDecodeSeconds = 0.0
     for (index, p) in suite.enumerated() {
-        let ids = try suitePromptIds(p, tokenizer: tokenizer)
+        let ids = try suitePromptIds(p, tokenizer: tokenizer, modelType: model.config.modelType)
         let maxNew = try ContextWindow(maximumTokens: model.contextCapacity)
             .admittedMaxNew(processedTokens: 0, incomingTokens: ids.count,
                             requestedMaxNew: p.maxNew ?? defaultMaxNew)

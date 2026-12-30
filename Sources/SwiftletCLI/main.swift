@@ -142,8 +142,16 @@ private func gpuTimingSummary(
         : "n/a/\(untimed)cb"
 }
 
-func runInfo(_ modelKey: String) {
-    guard let cfg = ArchConfig.known[modelKey] else {
+func runInfo(_ modelKey: String) throws {
+    let cfg: ArchConfig
+    var isDirectory: ObjCBool = false
+    if FileManager.default.fileExists(atPath: modelKey, isDirectory: &isDirectory), isDirectory.boolValue {
+        let dir = URL(fileURLWithPath: modelKey, isDirectory: true)
+        let q = try QwenConfig(url: dir.appendingPathComponent("config.json"))
+        cfg = try ArchConfig(qwenConfig: q, name: dir.lastPathComponent, repackSource: modelKey)
+    } else if let preset = ArchConfig.known[modelKey] {
+        cfg = preset
+    } else {
         print("unknown model \(modelKey); known: \(ArchConfig.known.keys.sorted().joined(separator: ", "))")
         exit(1)
     }
@@ -152,6 +160,9 @@ func runInfo(_ modelKey: String) {
     print("  experts: \(cfg.expertCount) x \(cfg.layerCount) layers = \(cfg.routedExpertTotal) blobs, top-\(cfg.expertTopK) + 1 shared")
     print("  expert blob (int4 g64): \(mib(cfg.expertBlobBytesInt4G64)) -> layer file ~\(gib(cfg.expertBlobBytesInt4G64 * cfg.expertCount))")
     print("  expert pool on SSD: ~\(gib(cfg.expertBlobBytesInt4G64 * cfg.routedExpertTotal))")
+    if let table = cfg.ngramBudgetInt4G64 {
+        print("  n-gram table on SSD: ~\(gib(table.bytes)), \(table.rowsPerToken) rows per token")
+    }
     print("  cold IO per token: \(cfg.routedFetchesPerToken) fetches, ~\(mib(cfg.expertBlobBytesInt4G64 * cfg.routedFetchesPerToken))")
     print("  KV per token (fp16, GQA layers only): \(cfg.kvBytesPerToken) B; 8K ctx = \(mib(cfg.kvBytesPerToken * 8192))")
     print("  DeltaNet fixed state: \(mib(cfg.deltaNetStateBytes))")
@@ -231,14 +242,14 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
     if CommandLine.arguments.contains("--gpu") {
         // Metal runtime: weights stay quantized; experts stream via the
         // bounded cache (--cache-gb) when the model is a .qpack container.
-        let cacheGB = Double(flagValue(CommandLine.arguments, "--cache-gb") ?? "8") ?? 8
+        let cacheGB = numericFlag("--cache-gb", default: 8, in: cacheGBRange)
         let metal = try QwenMetalModel(modelDir: url, cacheBudgetGB: cacheGB)
         // S1b prefill schedule knob: --prefill-chunk N sets the layer-major
         // chunk size; 0 restores the legacy token-major schedule (A/B runs).
         // Default (flag absent) is the model's layer-major default.
-        if let chunkFlag = flagValue(CommandLine.arguments, "--prefill-chunk"),
-           let chunk = Int(chunkFlag) {
-            metal.prefillMode = chunk <= 0 ? .tokenMajor : .layerMajor(chunkTokens: chunk)
+        if CommandLine.arguments.contains("--prefill-chunk") {
+            let chunk = numericFlag("--prefill-chunk", default: 0, in: 0...Int.max)
+            metal.prefillMode = chunk == 0 ? .tokenMajor : .layerMajor(chunkTokens: chunk)
         }
         // --no-page-cache: expert misses read past the kernel's file cache, so
         // every miss is a device read (experiment control, CACHE_SUITE.md).
@@ -273,9 +284,7 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
                 exit(2)
             }
             metal.lookahead = mode
-            if let w = flagValue(CommandLine.arguments, "--lookahead-width"), let width = Int(w), width > 0 {
-                metal.lookaheadWidth = width
-            }
+            metal.lookaheadWidth = numericFlag("--lookahead-width", default: metal.lookaheadWidth, in: 1...Int.max)
             FileHandle.standardError.write(Data("router lookahead: \(mode.rawValue)\n".utf8))
         }
         // S3b follow-up: what the device's counters can actually sample, and
@@ -299,18 +308,6 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
     }
 }
 
-/// EOS ids from generation_config.json / config.json (int or array).
-func eosTokenIDs(_ url: URL) -> Set<Int> {
-    var eos = Set<Int>()
-    for name in ["generation_config.json", "config.json"] {
-        guard let data = FileManager.default.contents(atPath: url.appendingPathComponent(name).path),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-        if let v = obj["eos_token_id"] as? Int { eos.insert(v) }
-        if let vs = obj["eos_token_id"] as? [Int] { eos.formUnion(vs) }
-    }
-    return eos
-}
-
 /// End-to-end text generation on the CPU reference runtime.
 func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawIds: [Int]?) async throws {
     let url = URL(fileURLWithPath: modelDir)
@@ -327,7 +324,7 @@ func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawI
         ids = tokenizer!.encode(text: prompt)
     }
 
-    let eos = eosTokenIDs(url)
+    let eos = TextGenerator.eosTokenIds(modelDir: url)
 
     // Same admission as TextGenerator/SwiftletSession: the model rejects an
     // oversized prompt itself, but the output request must be clamped here or
@@ -514,15 +511,35 @@ func flagValue(_ args: [String], _ name: String) -> String? {
     return args[i + 1]
 }
 
+/// Parses a numeric flag, or names the bad value on stderr and exits 2.
+func numericFlag<T: LosslessStringConvertible & Comparable>(
+    _ name: String, default defaultValue: T, in range: ClosedRange<T>
+) -> T {
+    do {
+        return try parseNumericFlag(CommandLine.arguments, name, default: defaultValue, in: range)
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+}
+
 let args = CommandLine.arguments
-switch args.count >= 2 ? args[1] : "help" {
+let command = args.count >= 2 ? args[1] : "help"
+switch command {
+case "--version":
+    print("swiftlet \(SwiftletVersion.string)")
 case "info" where args.count >= 3:
-    runInfo(args[2])
-case "verify" where args.count >= 4:
-    do { try runVerify(modelDir: args[2], fixturesPath: args[3]) } catch {
-        print("verify failed: \(error)")
+    do { try runInfo(args[2]) } catch {
+        FileHandle.standardError.write(Data("info failed: \(error)\n".utf8))
         exit(1)
     }
+case "verify" where args.count >= 4:
+    do { try runVerify(modelDir: args[2], fixturesPath: args[3]) } catch {
+        FileHandle.standardError.write(Data("verify failed: \(error)\n".utf8))
+        exit(1)
+    }
+case "sysinfo":
+    print(SystemInfo.current().report)
 case "dump-tensor" where args.count >= 5:
     // Debug: write the dequantized f32 weights of a module to a safetensors
     // file (swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>).
@@ -544,7 +561,7 @@ case "dump-tensor" where args.count >= 5:
         )
         print("wrote \(path) shape \(logicalShape) (\(w.count) floats)")
     } catch {
-        print("dump failed: \(error)")
+        FileHandle.standardError.write(Data("dump failed: \(error)\n".utf8))
         exit(1)
     }
 case "generate" where args.count >= 3 && flagValue(args, "--prompts-file") != nil:
@@ -552,11 +569,11 @@ case "generate" where args.count >= 3 && flagValue(args, "--prompts-file") != ni
         try await runSuite(
             modelDir: args[2],
             promptsFile: flagValue(args, "--prompts-file")!,
-            defaultMaxNew: Int(flagValue(args, "--max-new") ?? "256") ?? 256,
+            defaultMaxNew: numericFlag("--max-new", default: 256, in: 1...Int.max),
             answersPath: flagValue(args, "--answers"),
             tracePath: flagValue(args, "--trace-steps"))
     } catch {
-        print("generate failed: \(error)")
+        FileHandle.standardError.write(Data("generate failed: \(error)\n".utf8))
         exit(1)
     }
 case "generate" where args.count >= 3:
@@ -564,53 +581,57 @@ case "generate" where args.count >= 3:
         try await runGenerate(
             modelDir: args[2],
             prompt: flagValue(args, "--prompt") ?? "The fieldfare is a bird that",
-            maxNew: Int(flagValue(args, "--max-new") ?? "32") ?? 32,
+            maxNew: numericFlag("--max-new", default: 32, in: 1...Int.max),
             chat: args.contains("--chat"),
             rawIds: flagValue(args, "--ids").map { $0.split(separator: ",").compactMap { Int($0) } }
         )
     } catch {
-        print("generate failed: \(error)")
+        FileHandle.standardError.write(Data("generate failed: \(error)\n".utf8))
         exit(1)
     }
 case "chat" where args.count >= 3:
     do {
-        // Positional args after the model dir (minus flags) are user turns.
-        var turns: [String] = []
-        var skip = false
-        for a in args.dropFirst(3) {
-            if skip { skip = false; continue }
-            if a == "--max-new" || a == "--cache-gb" || a == "--system" { skip = true; continue }
-            if a.hasPrefix("--") { continue }
-            turns.append(a)
-        }
+        let turns = try parseChatTurns(args.dropFirst(3))
         try await runChat(
             modelDir: args[2],
             turns: turns.isEmpty ? ["What is the capital of Spain?"] : turns,
-            maxNew: Int(flagValue(args, "--max-new") ?? "256") ?? 256,
-            cacheGB: Double(flagValue(args, "--cache-gb") ?? "8") ?? 8,
+            maxNew: numericFlag("--max-new", default: 256, in: 1...Int.max),
+            cacheGB: numericFlag("--cache-gb", default: 8, in: cacheGBRange),
             greedy: args.contains("--greedy"),
             system: flagValue(args, "--system")
         )
+    } catch let error as UnknownChatFlag {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
     } catch {
-        print("chat failed: \(error)")
+        FileHandle.standardError.write(Data("chat failed: \(error)\n".utf8))
         exit(1)
     }
 default:
-    print("usage:")
-    print("  swiftlet info <model>            model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))")
-    print("  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture")
-    print("  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module")
-    print("  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]")
-    print("  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]")
-    print("  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]")
-    print("")
-    print("  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache")
-    print("  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)")
-    print("  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step")
-    print("  --cache-policy  with --gpu on a .qpack: expert cache eviction, lru (default) or lfu")
-    print("  --no-page-cache  with --gpu on a .qpack: expert misses bypass the OS file cache, so each is a device read (experiment control)")
-    print("  --lookahead      with --gpu on a .qpack: measure or prefetch, guess each next layer's experts from its router (experimental)")
-    print("  --lookahead-width  experts guessed per layer with --lookahead (default: the model's top-k)")
-    print("  --prompts-file  run every prompt in a JSONL suite back to back in one process (one model, one expert cache); see docs/CACHE_SUITE.md")
-    print("  --trace-steps  with --gpu on a .qpack: one JSON line per step (timing, expert fetch tiers, routing); see docs/CACHE_AB.md")
+    let usage = [
+        "usage:",
+        "  swiftlet info <model|model-dir>  model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
+        "  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture",
+        "  swiftlet sysinfo                 machine details for benchmark reports",
+        "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",
+        "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
+        "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
+        "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
+        "",
+        "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
+        "  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)",
+        "  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step",
+        "  --cache-policy  with --gpu on a .qpack: expert cache eviction, lru (default) or lfu",
+        "  --no-page-cache  with --gpu on a .qpack: expert misses bypass the OS file cache, so each is a device read (experiment control)",
+        "  --lookahead      with --gpu on a .qpack: measure or prefetch, guess each next layer's experts from its router (experimental)",
+        "  --lookahead-width  experts guessed per layer with --lookahead (default: the model's top-k)",
+        "  --prompts-file  run every prompt in a JSONL suite back to back in one process (one model, one expert cache); see docs/CACHE_SUITE.md",
+        "  --trace-steps  with --gpu on a .qpack: one JSON line per step (timing, expert fetch tiers, routing); see docs/CACHE_AB.md",
+    ].joined(separator: "\n")
+    if ["help", "--help", "-h"].contains(command) {
+        print(usage)
+    } else {
+        FileHandle.standardError.write(Data("\(usage)\n".utf8))
+        exit(2)
+    }
 }

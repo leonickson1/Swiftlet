@@ -88,9 +88,91 @@ import Testing
         var text = Self.textConfigCommon()
         text["max_position_embeddings"] = 0
         let url = try Self.write(text)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         #expect(throws: QwenConfig.Error.self) {
             _ = try QwenConfig(url: url)
         }
+    }
+
+    @Test(arguments: [
+        "hidden_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "vocab_size",
+        "full_attention_interval",
+        "linear_num_value_heads",
+        "linear_num_key_heads",
+        "linear_key_head_dim",
+        "linear_value_head_dim",
+        "linear_conv_kernel_dim",
+        "num_experts",
+        "num_experts_per_tok",
+        "moe_intermediate_size",
+        "shared_expert_intermediate_size",
+    ])
+    func rejectsNonpositiveStructuralDimensions(key: String) throws {
+        var text = Self.textConfigCommon()
+        text[key] = 0
+        let url = try Self.write(text)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        do {
+            _ = try QwenConfig(url: url)
+            Issue.record("expected invalidField for \(key) = 0")
+        } catch QwenConfig.Error.invalidField(let reason) {
+            #expect(reason.contains(key))
+        }
+    }
+
+    @Test func rejectsIncompatibleHeadRatiosAndExpertTopK() throws {
+        var badGQA = Self.textConfigCommon()
+        badGQA["num_attention_heads"] = 5
+        badGQA["num_key_value_heads"] = 2
+        let gqaURL = try Self.write(badGQA)
+        defer { try? FileManager.default.removeItem(at: gqaURL.deletingLastPathComponent()) }
+        #expect(throws: QwenConfig.Error.self) { _ = try QwenConfig(url: gqaURL) }
+
+        var badLinear = Self.textConfigCommon()
+        badLinear["linear_num_value_heads"] = 5
+        badLinear["linear_num_key_heads"] = 2
+        let linearURL = try Self.write(badLinear)
+        defer { try? FileManager.default.removeItem(at: linearURL.deletingLastPathComponent()) }
+        #expect(throws: QwenConfig.Error.self) { _ = try QwenConfig(url: linearURL) }
+
+        var badTopK = Self.textConfigCommon()
+        badTopK["num_experts"] = 4
+        badTopK["num_experts_per_tok"] = 8
+        let topKURL = try Self.write(badTopK)
+        defer { try? FileManager.default.removeItem(at: topKURL.deletingLastPathComponent()) }
+        #expect(throws: QwenConfig.Error.self) { _ = try QwenConfig(url: topKURL) }
+    }
+
+    @Test func rejectsInvalidFloatParameters() throws {
+        var badEps = Self.textConfigCommon()
+        badEps["rms_norm_eps"] = 0.0
+        let epsURL = try Self.write(badEps)
+        defer { try? FileManager.default.removeItem(at: epsURL.deletingLastPathComponent()) }
+        #expect(throws: QwenConfig.Error.self) { _ = try QwenConfig(url: epsURL) }
+
+        var badTheta = Self.textConfigCommon()
+        badTheta["rope_parameters"] = [
+            "rope_theta": 0.0,
+            "partial_rotary_factor": 0.25,
+        ]
+        let thetaURL = try Self.write(badTheta)
+        defer { try? FileManager.default.removeItem(at: thetaURL.deletingLastPathComponent()) }
+        #expect(throws: QwenConfig.Error.self) { _ = try QwenConfig(url: thetaURL) }
+
+        var badRotary = Self.textConfigCommon()
+        badRotary["rope_parameters"] = [
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 1.5,
+        ]
+        let rotaryURL = try Self.write(badRotary)
+        defer { try? FileManager.default.removeItem(at: rotaryURL.deletingLastPathComponent()) }
+        #expect(throws: QwenConfig.Error.self) { _ = try QwenConfig(url: rotaryURL) }
     }
 }

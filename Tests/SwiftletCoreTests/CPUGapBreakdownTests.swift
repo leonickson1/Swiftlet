@@ -6,7 +6,10 @@ import Testing
 /// than the S3a/S3b residual), rebuilt per step, and count exactly the work
 /// the schedule performs — so a change to the schedule shows up here before
 /// it shows up as a throughput surprise.
-@Suite struct CPUGapBreakdownTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct CPUGapBreakdownTests {
     static let fixturesDir = MetalModelTests.fixturesDir
 
     static func expectConservation(

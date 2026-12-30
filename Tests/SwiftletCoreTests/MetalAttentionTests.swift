@@ -6,7 +6,10 @@ import Testing
 /// state.kv stays the observable KV state — a CPU-side mirror copied from the
 /// GPU rows after each attention layer — so the existing KV parity
 /// assertions keep their meaning instead of trivially comparing empties.
-@Suite struct MetalAttentionTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct MetalAttentionTests {
     static let fixturesDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()

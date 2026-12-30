@@ -39,6 +39,35 @@ import Testing
         #expect(maxDiff < 1e-4, "token-by-token vs whole-sequence logits maxAbsDiff \(maxDiff)")
     }
 
+    /// Qwen4 carries more state across steps: the n-gram history and conv
+    /// rows of its PLE block and the indexer's keys. The fixture prompt runs
+    /// well past the indexer budget, so the later steps attend sparsely.
+    @Test func qwen4IncrementalMatchesWholeSequence() throws {
+        let model = try QwenCPUModel(modelDir: Self.fixturesDir.appendingPathComponent("tiny-model-qwen4"))
+        model.retainAllLayers = true
+        let fixtures = try SafetensorsFile(url: Self.fixturesDir.appendingPathComponent("tiny_forward_qwen4.safetensors"))
+        let tokens = try fixtures.ints("input_ids")
+        let V = model.config.vocabSize
+        let full = try fixtures.floats("logits")
+
+        func maxDiff(_ logits: [Float], at position: Int) -> Float {
+            var m: Float = 0
+            for i in 0..<V { m = max(m, abs(logits[i] - full[position * V + i])) }
+            return m
+        }
+        // Prefill 25 (an EOS, a complete block and the budget all come
+        // later), then one token at a time; every step's logits checked.
+        let state = QwenCPUModel.DecodeState()
+        var logits = try model.step(Array(tokens[0..<25]), state: state)
+        #expect(maxDiff(logits, at: 24) < 2e-3, "qwen4 prefill logits")
+        for p in 25..<tokens.count {
+            logits = try model.step([tokens[p]], state: state)
+            let d = maxDiff(logits, at: p)
+            #expect(d < 2e-3, "qwen4 step \(p) logits maxAbsDiff \(d)")
+        }
+        #expect(state.position == tokens.count)
+    }
+
     @Test func greedyContinuationIsDeterministic() throws {
         let model = try QwenCPUModel(modelDir: Self.fixturesDir.appendingPathComponent("tiny-model-q4"))
         model.retainAllLayers = true

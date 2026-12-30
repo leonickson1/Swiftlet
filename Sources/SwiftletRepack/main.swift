@@ -9,19 +9,32 @@ import SwiftletCore
 // network straight into the container. Re-run to resume after interruption.
 
 let args = CommandLine.arguments
+if args.contains("--version") {
+    print("swiftlet-repack \(SwiftletVersion.string)")
+    exit(0)
+}
 func value(_ flag: String) -> String? {
     guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
     return args[i + 1]
 }
 
+let usage = """
+    usage:
+      swiftlet-repack --source <mlx-checkpoint-dir> --output <dir>.qpack
+      swiftlet-repack --from-hf <org/repo> --output <dir>.qpack    (streaming, resumable)
+      swiftlet-repack --from-url <base-url> --output <dir>.qpack   (R2/CDN mirror, resumable)
+      --skip-space-check   write even when the disk looks too full for the container
+    """
+if args.contains("--help") || args.contains("-h") {
+    print(usage)
+    exit(0)
+}
 guard let output = value("--output") else {
-    print("usage:")
-    print("  swiftlet-repack --source <mlx-checkpoint-dir> --output <dir>.qpack")
-    print("  swiftlet-repack --from-hf <org/repo> --output <dir>.qpack    (streaming, resumable)")
-    print("  swiftlet-repack --from-url <base-url> --output <dir>.qpack   (R2/CDN mirror, resumable)")
+    FileHandle.standardError.write(Data("\(usage)\n".utf8))
     exit(2)
 }
 
+let skipSpaceCheck = args.contains("--skip-space-check")
 let start = Date()
 do {
     if let repo = value("--from-hf") {
@@ -29,25 +42,28 @@ do {
             source: .huggingFace(repo: repo),
             outputDir: URL(fileURLWithPath: output)
         )
+        installer.skipSpaceCheck = skipSpaceCheck
         try installer.install()
     } else if let base = value("--from-url") {
         let installer = StreamingInstaller(
             source: .baseURL(base),
             outputDir: URL(fileURLWithPath: output)
         )
+        installer.skipSpaceCheck = skipSpaceCheck
         try installer.install()
     } else if let source = value("--source") {
-        let repacker = QpackRepacker(
+        var repacker = QpackRepacker(
             checkpointDir: URL(fileURLWithPath: source),
             outputDir: URL(fileURLWithPath: output)
         )
+        repacker.skipSpaceCheck = skipSpaceCheck
         try repacker.repack()
     } else {
-        print("need --source, --from-hf, or --from-url")
+        FileHandle.standardError.write(Data("need --source, --from-hf, or --from-url\n\(usage)\n".utf8))
         exit(2)
     }
     print(String(format: "done in %.1fs", -start.timeIntervalSinceNow))
 } catch {
-    print("install failed: \(error)")
+    FileHandle.standardError.write(Data("install failed: \(error)\n".utf8))
     exit(1)
 }

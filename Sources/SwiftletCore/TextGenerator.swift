@@ -67,14 +67,22 @@ public final class TextGenerator: @unchecked Sendable {
         eosTokens = Self.eosTokenIds(modelDir: model.modelDir)
     }
 
-    /// EOS ids from generation_config.json / config.json (int or int array).
+    /// EOS ids from generation_config.json / config.json (int or int array,
+    /// including multimodal checkpoints that nest `eos_token_id` under
+    /// `text_config`).
     public static func eosTokenIds(modelDir: URL) -> Set<Int> {
+        func insertEOS(from obj: [String: Any], into eos: inout Set<Int>) {
+            if let v = obj["eos_token_id"] as? Int { eos.insert(v) }
+            if let vs = obj["eos_token_id"] as? [Int] { eos.formUnion(vs) }
+        }
         var eos = Set<Int>()
         for name in ["generation_config.json", "config.json"] {
             guard let data = FileManager.default.contents(atPath: modelDir.appendingPathComponent(name).path),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            if let v = obj["eos_token_id"] as? Int { eos.insert(v) }
-            if let vs = obj["eos_token_id"] as? [Int] { eos.formUnion(vs) }
+            insertEOS(from: obj, into: &eos)
+            if let textConfig = obj["text_config"] as? [String: Any] {
+                insertEOS(from: textConfig, into: &eos)
+            }
         }
         return eos
     }

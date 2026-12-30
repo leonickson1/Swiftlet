@@ -1,6 +1,7 @@
 # Swiftlet
 
 <a href="https://trendshift.io/repositories/102405?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-102405" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/102405/daily?language=Swift" alt="leonickson1%2FSwiftlet | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/102405?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-102405" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/102405/weekly?language=Swift" alt="leonickson1%2FSwiftlet | Trendshift" width="250" height="55"/></a>
 <a href="https://news.ycombinator.com/item?id=49158333" target="_blank" rel="noopener noreferrer"><img src="https://hackergit.org/badge/leonickson1/Swiftlet.svg?style=card" alt="Hacker News: 312 points, 141 comments" width="250" height="55"/></a>
 
 ![Platforms](https://img.shields.io/badge/platforms-macOS%2014%2B%20%7C%20iOS%2017%2B-blue)
@@ -10,14 +11,23 @@
 [![Release](https://img.shields.io/github/v/release/leonickson1/Swiftlet)](https://github.com/leonickson1/Swiftlet/releases)
 [![35B](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Qwen3.6--35B--qpack-yellow)](https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-qpack)
 [![80B](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Qwen3--Next--80B--qpack-yellow)](https://huggingface.co/Leonickson/Qwen3-Next-80B-A3B-qpack)
+[![Qwen4](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Qwen4--35B--qpack-yellow)](https://huggingface.co/Leonickson/Qwen4-35B-A3B-qpack)
 [![Built with Claude Code](https://img.shields.io/badge/built%20with-Claude%20Code-D97757)](https://claude.com/claude-code)
 
 **Run 35B and 80B Qwen models on ordinary Apple devices, including iPhones.**
 
-Swiftlet is a Swift + Metal runtime for the Qwen3-Next and Qwen3.5/3.6 MoE
-hybrid model family. It keeps only the small dense core of a model resident in
+<p align="center">
+  <img src="docs/images/hero-80b.gif" alt="Real-time recording of swiftlet chat answering a question with Qwen3-Next-80B on a 48 GB M5 Pro MacBook Pro. The answer streams at 15 tokens per second while the swiftlet process uses 3.3 GiB of memory, next to 41.8 GiB of model weights on disk.">
+</p>
+<p align="center"><em>Real time, not sped up: Qwen3-Next-80B on a 48 GB M5 Pro MacBook Pro, with Swiftlet using 3.3 GiB of memory for 41.8 GiB of weights.</em></p>
+
+Built by [Monish Soundar Raj](https://monishsoundarraj.com).
+
+Swiftlet is a Swift + Metal runtime for the Qwen3-Next, Qwen3.5/3.6 and Qwen4
+MoE hybrid model family. It keeps only the small dense core of a model resident in
 memory and streams the routed Mixture-of-Experts weights from storage on
-demand. On a 24 GB M5 MacBook Air with v0.1.0:
+demand. On a 24 GB M5 MacBook Air with v0.1.0, and Qwen4-35B on a 48 GB M5 Pro
+MacBook Pro built from source:
 
 | Model | Disk | Dense core (always in RAM) | Expert cache | Peak RAM | Prompt (prefill) | Decode |
 |---|---|---|---|---|---|---|
@@ -25,6 +35,14 @@ demand. On a 24 GB M5 MacBook Air with v0.1.0:
 | | | | 8 GB (default) | 9.5 GiB | 69 tok/s | 17 tok/s |
 | [Qwen3-Next-80B-A3B, 4-bit](https://huggingface.co/Leonickson/Qwen3-Next-80B-A3B-qpack) | 42 GB | 1.3 GB | 2 GB | 3.6 GiB | 50 tok/s | 10.7 tok/s |
 | | | | 8 GB (default) | 9.6 GiB | 48 tok/s | 10.5 tok/s |
+| [Qwen4-35B-A3B, 4-bit](https://huggingface.co/Leonickson/Qwen4-35B-A3B-qpack) (M5 Pro) | 29 GB | 1.6 GB | 2 GB | 3.9 GiB | 79 tok/s | 19 tok/s |
+| | | | 8 GB (default) | 9.9 GiB | 68 tok/s | 19 tok/s |
+
+Qwen4's 11.5 GB n-gram embedding table stays on the SSD like the experts,
+since each token reads only 16 rows of it. With a 0.25 GB cache and every
+expert miss read from the SSD, Qwen4 runs in 1.9 GiB at about 10 tok/s. It
+needs a build from source for now; `swiftlet chat` and the server run it with
+reasoning off.
 
 The dense core (attention, DeltaNet, routers, shared experts, embeddings) is
 loaded once; the routed experts stay on the SSD and pass through the expert
@@ -52,6 +70,12 @@ file-backed (`-lm mmap --repack 0`) and fitted to the GPU automatically; warm
 requests, mean of three runs. Swiftlet's outputs are token-for-token identical
 with the expert cache on or off.
 
+Community datapoint, by @MotherOfClamperl: a MacBook Air M1 (7-core GPU,
+16 GB) runs Qwen4-35B with a 2 GB cache in 3.7 GiB with no swap, at about 15 tok/s
+prefill and 2.5 tok/s decode on prompts up to about 2,000 tokens. Longer
+prompts prefill at a similar rate: 8,674 tokens took 6.7 minutes (21 tok/s) on
+an M1 Mac mini (8-core GPU, 16 GB) with the same cache.
+
 The [8-bit 35B](https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-8bit-qpack)
 (34 GB on disk) is the quality tier for Macs: on identical prompts it removes
 the repetition artifacts the 4-bit build can show on longer writing tasks.
@@ -67,6 +91,13 @@ more than the machine's RAM) in 6.9 GiB at about 4.8 tok/s, and runs the 4-bit
 parameters (about 3B for the 35B and 80B, about 17B for the 397B) far more than
 container size.
 
+More datapoints are welcome: post your device's numbers in the
+[benchmark thread](https://github.com/leonickson1/Swiftlet/discussions/85). Run
+`swiftlet sysinfo` to print the hardware, OS, Swiftlet version and free space
+on the volume holding `~/models`. If that directory does not exist, the
+command checks your home volume. If you built from source, add the commit,
+then add your benchmark results before posting.
+
 The 35B also runs on an iPhone 17 in about 2.5 GB of RAM, at about 1 tok/s
 (measured before v0.1.0). [ANEMLL](https://www.anemll.com/) showed a 397B MoE
 streaming on an iPhone 17 Pro as a proof of concept in early 2026.
@@ -77,7 +108,21 @@ like large models but recall facts like small ones.
 
 ## Quick start: try it on a Mac
 
-Prebuilt binaries for Apple Silicon, no Xcode needed:
+Prebuilt binaries for Apple Silicon, no Xcode needed on macOS 26 or later. On
+macOS 14 or 15, the v0.1.0 binaries also need Xcode 26 installed, because they
+link a Swift library that macOS only ships from 26 on. With Homebrew:
+
+```bash
+brew install leonickson1/tap/swiftlet
+
+# Download the 35B container (18 GB), then chat:
+swiftlet-repack \
+  --from-url https://pub-c0cfece2dbc340dbb2cd9d94310a7d68.r2.dev/qwen3.6-35b-qpack \
+  --output ~/models/qwen3.6-35b.qpack
+swiftlet chat ~/models/qwen3.6-35b.qpack "What is the capital of Spain?"
+```
+
+Or without Homebrew:
 
 ```bash
 curl -L https://github.com/leonickson1/Swiftlet/releases/download/v0.1.0/swiftlet-v0.1.0-macos-arm64.tar.gz | tar xz
@@ -118,6 +163,12 @@ swift build -c release
   --from-url https://pub-c0cfece2dbc340dbb2cd9d94310a7d68.r2.dev/qwen3.6-35b-8bit-qpack \
   --output ~/models/qwen3.6-35b-8bit.qpack
 
+# Or Qwen4-35B (29 GB on disk, about 3.9 GiB of RAM with a 2 GB cache;
+# needs this source build, and is on Hugging Face only for now):
+.build/release/swiftlet-repack \
+  --from-hf Leonickson/Qwen4-35B-A3B-qpack \
+  --output ~/models/qwen4-35b.qpack
+
 # The same containers are on Hugging Face (anonymous downloads are
 # rate-limited there, so the mirror is usually much faster):
 #   --from-hf Leonickson/Qwen3.6-35B-A3B-qpack
@@ -142,12 +193,37 @@ swift build -c release
 
 The same command also repacks raw MLX checkpoints
 (`--from-hf mlx-community/...` or `--source /path/to/checkpoint`).
+For Qwen3.8-Flash-Next (180B, Qwen4 family), use the source build above
+and allow 115 GB of free SSD space. The repacker streams the 4-bit
+checkpoint directly into the container. The chat example limits the expert
+cache to 256 MiB.
+
+```bash
+.build/release/swiftlet info qwen3.8-flash-next
+.build/release/swiftlet-repack \
+  --from-hf mlx-community/Qwen3.8-Flash-Next-4bit \
+  --output ~/models/qwen3.8-flash-next.qpack
+.build/release/swiftlet chat ~/models/qwen3.8-flash-next.qpack \
+  --cache-gb 0.25 "Why does ice float on water?"
+```
+
 [INSTALL.md](INSTALL.md) walks through every step, including chat clients.
 
 Requirements: Apple Silicon, macOS 14+ or iOS 17+, and free SSD space for the
-container (18 GB for the 35B, 34 GB for the 8-bit 35B, 42 GB for the 80B).
+container (18 GB for the 35B, 34 GB for the 8-bit 35B, 42 GB for the 80B,
+111 GB for the 4-bit 180B).
 
 ## How it works
+
+<p align="center">
+  <img src="docs/images/moe-layer.svg" alt="One MoE layer of the 80B: the router keeps 10 of 512 experts; the dense core stays in memory and the selected experts come from the cache or the SSD">
+</p>
+
+*One MoE layer of the 80B, with a real routing decision from a recorded run.
+The router keeps 10 of the layer's 512 experts: 8 were already in the expert
+cache and 2 were read from the SSD. The norm, router and shared expert stay
+in memory, and the 502 experts the router skipped are not touched for this
+token.*
 
 These models activate only about 3B of their parameters per token. Each layer
 routes every token to 10 of 512 experts (80B) or 8 of 256 (35B). Swiftlet:
@@ -161,10 +237,22 @@ routes every token to 10 of 512 experts (80B) or 8 of 256 (35B). Swiftlet:
   routing is strongly local within a response, so an 8 GB cache serves 92
   percent (35B) and 83 percent (80B) of expert loads;
 - reads a prompt layer by layer in chunks of up to 512 tokens with tiled
-  kernels, so each layer's experts are read once per prompt, with output
-  identical bit for bit to processing the prompt token by token;
+  kernels. Each layer runs over several chunks before the next one, so its
+  experts are read once per 4,096 prompt tokens on Qwen4-35B (16,384 on
+  Qwen3.6-35B). Output is identical bit for bit to processing the prompt
+  token by token;
 - runs the whole forward pass on Metal with runtime-compiled shaders, so no
   Metal toolchain is needed at build time and the same code ships on iOS.
+
+<p align="center">
+  <img src="docs/images/datapath.svg" alt="Where the 80B's bytes live, drawn to scale: the .qpack container on the SSD, the expert cache in the Mac's memory, and the full model that would not fit">
+</p>
+
+*Where the 80B's bytes live, drawn to scale. Only the 1.26 GiB dense core
+stays resident. Recently used experts sit in a cache of the size you choose,
+and a miss is one `pread` from that layer's expert file. The lines show one
+real token with an 8 GiB cache: 446 of its 480 expert loads hit the cache.
+Loading every weight would take 41.8 GiB, more than the 24 GB Mac has.*
 
 75 percent of the layers use Gated DeltaNet linear attention with a
 fixed-size recurrent state, so there is no growing KV cache for those layers
@@ -185,7 +273,11 @@ Swiftlet is a library first:
    on loopback, so any chat UI that talks to OpenAI-compatible endpoints can
    use a streamed local model. It honors string/array `stop`, reports `stop`
    versus `length`, and cancels queued or active generation when the client
-   disconnects.
+   disconnects. A model that fails to open exits by kind, with one stderr
+   line naming it: 3 `container` (directory missing, incomplete or damaged),
+   4 `config` (`config.json` refused by name), 5 `resource` (cache budget,
+   KV allocation or port), 6 `backend` (no Metal device, kernels); 2 is a
+   usage error.
 4. **An iPhone app.** The open-source app
    [leonickson1/localLLM](https://github.com/leonickson1/localLLM) embeds
    SwiftletCore.

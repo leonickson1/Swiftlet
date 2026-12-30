@@ -4,7 +4,10 @@ import Testing
 
 /// Batching independent GEMVs into gemv_affine_fast_multi dispatches must
 /// compute exactly what one dispatch per GEMV did.
-@Suite struct BatchedGemvTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct BatchedGemvTests {
     static func repacked(_ modelName: String) throws -> URL {
         let src = MetalModelTests.fixturesDir.appendingPathComponent(modelName)
         let out = FileManager.default.temporaryDirectory

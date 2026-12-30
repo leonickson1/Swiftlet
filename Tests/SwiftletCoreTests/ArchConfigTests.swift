@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SwiftletCore
 
@@ -64,5 +65,90 @@ import Testing
         #expect(poolGiB > 200 && poolGiB < 210)
         let perTokenGiB = Double(c.expertBlobBytesInt4G64 * c.routedFetchesPerToken) / Double(1 << 30)
         #expect(perTokenGiB > 3.8 && perTokenGiB < 4.1)
+    }
+
+    @Test func qwen4_35BLayout() throws {
+        let c = try #require(ArchConfig.known["qwen4-35b"])
+        #expect(c == .qwen4_35B)
+        #expect(c.family == .qwen4Moe)
+        #expect(c.repackSource == "Leonickson/Qwen4-35B-A3B-qpack")
+        #expect(c.maxPositionEmbeddings == 1_048_576)
+        #expect(c.linearLayerCount == 30 && c.fullAttentionLayerCount == 10)
+        #expect(c.routedExpertTotal == 10_240 && c.routedFetchesPerToken == 320)
+        #expect(c.expertBlobBytesInt4G64 == 1_769_472)
+        #expect(c.kvBytesPerToken == 20_480)
+        #expect(c.ngram == NGramHashTests.qwen4)
+        let table = try #require(c.ngramBudgetInt4G64)
+        // The checkpoint has 160,003,086 rows of 128 weights across 16 heads.
+        #expect(table.bytes == 160_003_086 * 72)
+        #expect(table.rowsPerToken == 16)
+        #expect(ArchConfig.qwen3_6_35B.ngramBudgetInt4G64 == nil)
+    }
+
+    @Test(arguments: [
+        ("tiny-model", ArchConfig.Family.qwen3Next),
+        ("tiny-model-q35", .qwen3_5Moe),
+        ("tiny-model-qwen4", .qwen4Moe),
+    ])
+    func checkpointLayout(_ fixture: String, _ family: ArchConfig.Family) throws {
+        let dir = MetalModelTests.fixturesDir.appendingPathComponent(fixture)
+        let q = try QwenConfig(url: dir.appendingPathComponent("config.json"))
+        let c = try ArchConfig(qwenConfig: q, name: fixture, repackSource: dir.path)
+        #expect(c.family == family)
+        #expect(c.linearLayerCount == 6 && c.fullAttentionLayerCount == 2)
+        #expect(c.routedExpertTotal == 64 && c.routedFetchesPerToken == 16)
+        #expect(c.expertBlobBytesInt4G64 == 3456)
+        #expect(c.kvBytesPerToken == 256)
+        #expect(c.deltaNetStateBytes == 6144)
+        #expect(c.ngram == q.ngram)
+        #expect(c.ngramBudgetInt4G64?.rowsPerToken == (family == .qwen4Moe ? 4 : nil))
+    }
+
+    @Test func nestedQwen36UsesCheckpointDimensions() throws {
+        var text = QwenConfigTests.textConfigCommon()
+        text["model_type"] = "qwen3_6_moe_text"
+        text["num_hidden_layers"] = 13
+        text["full_attention_interval"] = 3
+        text["shared_expert_intermediate_size"] = 48
+        text["norm_topk_prob"] = false
+        let url = try QwenConfigTests.write(["text_config": text])
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let c = try ArchConfig(qwenConfig: QwenConfig(url: url), name: "custom", repackSource: url.path)
+        #expect(c.family == .qwen3_5Moe)
+        #expect(c.fullAttentionLayerCount == 4 && c.linearLayerCount == 9)
+        #expect(c.moeIntermediateSize == 32 && c.sharedExpertIntermediateSize == 48)
+        #expect(!c.normTopKProb)
+    }
+
+    @Test func presetRoundTrip() throws {
+        let c = ArchConfig.qwen3Next80B
+        let url = try QwenConfigTests.write([
+            "model_type": c.family.rawValue,
+            "hidden_size": c.hiddenSize,
+            "num_hidden_layers": c.layerCount,
+            "full_attention_interval": c.fullAttentionInterval,
+            "vocab_size": c.vocabSize,
+            "tie_word_embeddings": c.tieWordEmbeddings,
+            "rms_norm_eps": c.rmsNormEps,
+            "num_attention_heads": c.attnHeads,
+            "num_key_value_heads": c.kvHeads,
+            "head_dim": c.headDim,
+            "partial_rotary_factor": c.partialRotaryFactor,
+            "rope_theta": c.ropeTheta,
+            "max_position_embeddings": c.maxPositionEmbeddings,
+            "linear_num_value_heads": c.linearVHeads,
+            "linear_num_key_heads": c.linearKHeads,
+            "linear_key_head_dim": c.linearKHeadDim,
+            "linear_value_head_dim": c.linearVHeadDim,
+            "linear_conv_kernel_dim": c.convKernelSize,
+            "num_experts": c.expertCount,
+            "num_experts_per_tok": c.expertTopK,
+            "moe_intermediate_size": c.moeIntermediateSize,
+            "shared_expert_intermediate_size": c.sharedExpertIntermediateSize,
+            "norm_topk_prob": c.normTopKProb,
+        ])
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let loaded = try ArchConfig(qwenConfig: QwenConfig(url: url), name: c.name, repackSource: c.repackSource)
+        #expect(loaded == c)
     }
 }

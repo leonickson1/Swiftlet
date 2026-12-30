@@ -54,6 +54,14 @@ Downloading with `curl` avoids the macOS warning for unnotarized binaries. If
 you downloaded the archive in a browser, run `xattr -dr com.apple.quarantine .`
 inside the folder first.
 
+With Homebrew, `brew install leonickson1/tap/swiftlet` installs the same
+binaries and puts `swiftlet`, `swiftlet-repack` and `swiftlet-server` on your
+PATH, so in step 3 you can drop the `.build/release/` prefix.
+
+The v0.1.0 binaries run as is on macOS 26 or later. On macOS 14 or 15 they
+also need Xcode 26 in `/Applications`, because they link
+`libswiftCompatibilitySpan.dylib`, which macOS only ships from 26 on.
+
 ---
 
 ## 1. Install the Swift toolchain
@@ -378,6 +386,24 @@ PY
 The API key is required by the client library but ignored by the server, so any
 non-empty string is fine.
 
+### Function calls
+
+On a model with a tool-aware chat template, pass OpenAI function definitions
+in `tools`. Use `tool_choice="auto"` (the default) or `"none"` to disable new
+calls. `"required"` and named choices return HTTP 400.
+
+When `finish_reason` is `"tool_calls"`, keep the assistant message in the
+history. Your client decides whether to run each function. Check its name
+and parse and validate `call.function.arguments` before using it. Append one
+message per result, for example
+`{"role": "tool", "tool_call_id": call.id, "content": "17°C"}` in Python,
+then send the updated history with the same tools. For streaming, collect
+`delta.tool_calls` by `index`. Text outside the calls stays in `content`.
+
+Qwen repeats parameter tags for each argument. With tools enabled the server
+defaults to `no_repeat_ngram=0` so the repetition filter permits those tags.
+An explicit setting still takes precedence.
+
 ### Any OpenAI-compatible CLI
 
 Tools like aider and the OpenAI CLI read these two variables:
@@ -481,6 +507,11 @@ comes from Xcode and the dialog stops. If you are blocked before that,
 **The download stopped partway**
 Rerun the identical `swiftlet-repack` command. It resumes rather than starting
 over.
+
+**`install failed: needs ... GiB more`**
+The disk that holds `--output` has no room for the rest of the container. Free
+some space or choose another disk, then rerun the command. If you know it will
+fit, add `--skip-space-check`.
 
 **Generation is slow to produce the first token on a long prompt**
 That is prefill. Since v0.1.0 prompts are processed in chunks of up to 512

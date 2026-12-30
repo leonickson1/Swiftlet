@@ -131,7 +131,7 @@ import SwiftletCore
     @Test func finishReasonMappingIsTruthful() {
         #expect(openAIFinishReason(.stop) == "stop")
         #expect(openAIFinishReason(.length) == "length")
-        #expect(openAIFinishReason(.cancelled) == nil)
+        #expect(openAIFinishReason(.cancelled) == "length")
         #expect(openAIFinishReason(nil) == nil)
     }
 
@@ -224,7 +224,98 @@ import SwiftletCore
         }
     }
 
+    // MARK: OpenAI error objects
+
+    @Test func errorObjectSeparatesClientAndServerErrors() throws {
+        for (refusal, type) in [
+            (RequestRefusal(status: .notFound, description: "why", code: "a_code"), "invalid_request_error"),
+            (RequestRefusal(status: .internalServerError, description: "why", code: "a_code"), "server_error"),
+        ] {
+            let payload = try #require(JSONSerialization.jsonObject(
+                with: jsonData(refusal.payload)) as? [String: Any])
+            let error = try #require(payload["error"] as? [String: Any])
+            #expect(error["message"] as? String == "why")
+            #expect(error["type"] as? String == type)
+            #expect(error["param"] is NSNull, "param is present and null when no field is at fault")
+            #expect(error["code"] as? String == "a_code")
+        }
+    }
+
+    @Test func undecodableBodyIsRefusedByPathAndProblem() {
+        for (json, param, problem) in [
+            (#"{}"#, "messages", "missing"),
+            (#"{"messages":[{"role":"user","content":"hi"},{"content":"hi"}]}"#, "messages[1].role", "missing"),
+            (#"{"messages":5}"#, "messages", "number"),
+            (#"{"messages":[{"role":null,"content":"hi"}]}"#, "messages[0].role", "null"),
+            (#"{"messages":[{"role":"user","content":[{"type":"text"}]}]}"#, "messages[0].content", "has no text"),
+            (#"{"messages":[],"max_tokens":1.5}"#, nil, "1.5"),
+            (#"{"messages":"#, nil, "not valid JSON"),
+        ] as [(String, String?, String)] {
+            do {
+                _ = try decode(json)
+                Issue.record("\(json) was decoded")
+            } catch {
+                let refusal = requestRefusal(for: error)
+                #expect(refusal.status == .badRequest)
+                #expect(refusal.code == "malformed_request")
+                #expect(refusal.param == param)
+                #expect(refusal.description.hasPrefix(param.map { $0 + ": " } ?? ""))
+                #expect(refusal.description.contains(problem), "\(refusal)")
+            }
+        }
+    }
+
+    @Test func generationFailureKeepsItsStatus() {
+        let full = generationRefusal(for: ContextWindowError.capacityExceeded(
+            processed: 0, incoming: 9, maximum: 8))
+        #expect(full.status == .badRequest)
+        #expect(full.code == "context_length_exceeded")
+        #expect(generationRefusal(for: ContextWindowError.emptyInput).status == .badRequest)
+        #expect(generationRefusal(for: CancellationError()).status == .internalServerError)
+    }
+
     // MARK: request limits, decided before the model is touched
+
+    /// Neither a batch of choices nor best-of sampling is supported. The
+    /// admission check must refuse the field before streaming can begin.
+    @Test func multipleChoicesAreRefusedByName() throws {
+        for field in ["n", "best_of"] {
+            for value in [0, -5, 2, Int.max] {
+                for stream in [false, true] {
+                    let request = try decode(
+                        #"{"messages":[],"\#(field)":\#(value),"stream":\#(stream)}"#)
+                    do {
+                        _ = try requestedMaxNew(request)
+                        Issue.record("\(field)=\(value), stream=\(stream) was admitted")
+                    } catch let refusal as RequestRefusal {
+                        #expect(refusal.status == .badRequest)
+                        #expect(refusal.description.hasPrefix(field + " "), "the refusal must name the field: \(refusal)")
+                        #expect(refusal.description.contains("got \(value)"))
+                        let payload = try #require(JSONSerialization.jsonObject(
+                            with: jsonData(refusal.payload)) as? [String: Any])
+                        let error = try #require(payload["error"] as? [String: String])
+                        #expect(error["message"] == refusal.description)
+                        #expect(error["type"] == "invalid_request_error")
+                        #expect(error["param"] == field)
+                        #expect(error["code"] == "unsupported_value")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Absent, null and explicit single-choice fields keep the same budget.
+    @Test func singleChoiceIsAdmittedAsBefore() throws {
+        for json in [
+            #"{"messages":[],"max_tokens":7}"#,
+            #"{"messages":[],"max_tokens":7,"n":1}"#,
+            #"{"messages":[],"max_tokens":7,"best_of":1}"#,
+            #"{"messages":[],"max_tokens":7,"n":1,"best_of":1,"stream":true}"#,
+            #"{"messages":[],"max_tokens":7,"n":null,"best_of":null}"#,
+        ] {
+            #expect(try requestedMaxNew(decode(json)) == 7)
+        }
+    }
 
     /// `max_tokens: 0` is refused by the field's name. mlx-lm's server
     /// accepted 0 and let the generator reject it (mlx-lm `bacd9e8`); here it
@@ -247,6 +338,7 @@ import SwiftletCore
                 #expect(refusal.status == .badRequest)
                 #expect(refusal.description.hasPrefix(field + " "), "the refusal must name the field: \(refusal)")
                 #expect(refusal.description.contains("got \(value)"))
+                #expect(refusal.param == field)
             }
         }
     }

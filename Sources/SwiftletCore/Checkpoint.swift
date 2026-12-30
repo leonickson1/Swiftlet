@@ -49,6 +49,20 @@ public final class Checkpoint {
         case missingConfig(String)
         /// `config.json` exists but cannot be read as a JSON object.
         case malformedConfig(path: String, reason: String)
+        /// `model.safetensors.index.json` exists but cannot be read as a valid
+        /// sharded weight map.
+        case malformedIndex(path: String, reason: String)
+        /// The checkpoint's quantization is declared by Hugging Face or NVIDIA
+        /// ModelOpt metadata and not by an mlx-lm `quantization` block:
+        /// `source` is where it was found (`config.json quantization_config`,
+        /// `config.json text_config.quantization_config` or a sibling
+        /// `hf_quant_config.json`, the three places mlx-lm reads it from) and
+        /// `algorithm` the `quant_method` / `quant_algo` it names (`unknown`
+        /// when it names neither). mlx-lm quantizes or dequantizes such a
+        /// checkpoint while loading it; this reader has no on-load quantizer,
+        /// so before this check the directory opened as plain unquantized
+        /// weights and failed later, on a tensor the error then blamed.
+        case hfQuantizedCheckpoint(source: String, algorithm: String)
 
         public var description: String {
             switch self {
@@ -59,6 +73,13 @@ public final class Checkpoint {
                     + "model.safetensors.index.json, and the tokenizer files; copy them from the source)"
             case .malformedConfig(let path, let reason):
                 return "config.json at \(path) is not a JSON object (\(reason))"
+            case .malformedIndex(let path, let reason):
+                return "model.safetensors.index.json at \(path) is invalid (\(reason))"
+            case .hfQuantizedCheckpoint(let source, let algorithm):
+                return "\(source) declares a Hugging Face / ModelOpt quantization (\(algorithm)) and config.json "
+                    + "has no mlx-lm \"quantization\" block: the weights are not in the mlx-lm affine layout "
+                    + "(packed weight + scales + biases) this reader dequantizes; convert the checkpoint with "
+                    + "mlx_lm.convert (python -m mlx_lm.convert --hf-path <dir-or-repo> -q) and open the result"
             case .unsupportedBits(let bits): return "unsupported \(bits)-bit quantization (affine 4- and 8-bit only)"
             case .badShape(let name): return "bad shape for tensor \(name)"
             case .unsupportedQuantMode(let mode, let module):
@@ -80,6 +101,7 @@ public final class Checkpoint {
     private var files: [SafetensorsFile] = []
     private var fileURLs: [URL] = []
     private var tensorToFile: [String: Int] = [:]
+    private var needsQwen4NormOffset = false
 
     /// Parses mlx-lm's quantization block and refuses any mode this reader
     /// cannot dequantize, so every entry point (checkpoint open, repack, the
@@ -115,6 +137,12 @@ public final class Checkpoint {
         }
         for (module, spec) in overrides.sorted(by: { $0.key < $1.key }) where spec.mode != affineMode {
             throw Error.unsupportedQuantMode(mode: spec.mode, module: module)
+        }
+        if let d = defQuant, d.groupSize <= 0 {
+            throw Error.badShape("quantization: group_size must be positive (got \(d.groupSize))")
+        }
+        for (module, spec) in overrides.sorted(by: { $0.key < $1.key }) where spec.groupSize <= 0 {
+            throw Error.badShape("\(module): group_size must be positive (got \(spec.groupSize))")
         }
         return (defQuant, overrides)
     }
@@ -185,29 +213,143 @@ public final class Checkpoint {
         return cfg
     }
 
+    /// Hugging Face / NVIDIA ModelOpt quantization metadata, read from the
+    /// three places mlx-lm reads it from when it loads a checkpoint
+    /// (`mlx_lm/utils.py` `load_model`, since mlx-lm `3696eb2`), in its order:
+    /// `config.json`'s `quantization_config`, else
+    /// `text_config.quantization_config`, else a sibling `hf_quant_config.json`
+    /// ("NVIDIA ModelOpt exports keep their quantization metadata in a separate
+    /// file"), which `hfQuantConfig` is asked for only when neither key is
+    /// present. Returns the first source found and the algorithm it names, nil
+    /// when the checkpoint carries none. An empty object declares nothing, as
+    /// mlx-lm treats it.
+    public static func hfQuantization(fromConfig cfg: [String: Any],
+                                      hfQuantConfig: () throws -> [String: Any]?) throws
+        -> (source: String, algorithm: String)? {
+        if let q = cfg["quantization_config"] as? [String: Any], !q.isEmpty {
+            return ("config.json quantization_config", hfQuantAlgorithm(q))
+        }
+        if let text = cfg["text_config"] as? [String: Any],
+           let q = text["quantization_config"] as? [String: Any], !q.isEmpty {
+            return ("config.json text_config.quantization_config", hfQuantAlgorithm(q))
+        }
+        if let q = try hfQuantConfig() {
+            return ("hf_quant_config.json", hfQuantAlgorithm(q))
+        }
+        return nil
+    }
+
+    /// The algorithm an HF `quantization_config` or a ModelOpt
+    /// `hf_quant_config.json` object names: transformers' `quant_method`
+    /// (`fp8`, `awq`, `gptq`, `compressed-tensors`, `modelopt`, ...), ModelOpt's
+    /// `quant_algo` (`NVFP4`, `FP8`; at the top level, or under `quantization`
+    /// where the sidecar nests it). An object carrying both (a ModelOpt entry
+    /// embedded by transformers) is reported as `method/algo`; one carrying
+    /// neither as `unknown`.
+    static func hfQuantAlgorithm(_ object: [String: Any]) -> String {
+        let method = object["quant_method"] as? String
+        let algo = (object["quant_algo"] as? String)
+            ?? ((object["quantization"] as? [String: Any])?["quant_algo"] as? String)
+        switch (method, algo) {
+        case let (method?, algo?): return "\(method)/\(algo)"
+        case let (method?, nil): return method
+        case let (nil, algo?): return algo
+        case (nil, nil): return "unknown"
+        }
+    }
+
+    /// `hf_quant_config.json` parsed as a JSON object; nil for an absent file
+    /// (`data == nil`). A present but unreadable one still counts, as `[:]`
+    /// (algorithm `unknown`): mlx-lm keys on the file's existence.
+    public static func hfQuantConfig(from data: Data?) -> [String: Any]? {
+        guard let data else { return nil }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+    }
+
+    /// The sidecar beside a directory's `config.json`, nil when absent.
+    public static func readHFQuantConfig(inDirectory dir: URL) -> [String: Any]? {
+        hfQuantConfig(from: FileManager.default.contents(
+            atPath: dir.appendingPathComponent("hf_quant_config.json").path))
+    }
+
+    /// Refuses, by name, a checkpoint whose quantization is declared by
+    /// Hugging Face / ModelOpt metadata alone. Every entry point decides here
+    /// -- checkpoint open (so the repacker and both model loaders), and the
+    /// streaming installer before its shard plan -- and names the same source
+    /// and algorithm. A checkpoint that also carries an mlx-lm `quantization`
+    /// block is not refused: mlx-lm writes `quantization_config` as a copy of
+    /// `quantization` on every quantized convert (`save_config`), so the HF
+    /// key beside the block means "converted by mlx-lm", and the block's mode
+    /// is what `quantization(fromConfig:)` then decides. `hfQuantConfig` is
+    /// consulted only when it is needed (no block, neither config key), so an
+    /// ordinary install fetches nothing extra.
+    public static func checkHFQuantization(config cfg: [String: Any],
+                                           hfQuantConfig: () throws -> [String: Any]?) throws {
+        if (cfg["quantization"] as? [String: Any]) != nil { return }
+        if let found = try hfQuantization(fromConfig: cfg, hfQuantConfig: hfQuantConfig) {
+            throw Error.hfQuantizedCheckpoint(source: found.source, algorithm: found.algorithm)
+        }
+    }
+
+    /// Parses a `model.safetensors.index.json` payload into a non-empty
+    /// `tensor -> shard filename` map, refusing malformed or empty indexes by
+    /// name instead of silently falling back to single-file `model.safetensors`.
+    public static func parseShardIndex(data: Data, path: String = "model.safetensors.index.json") throws
+        -> [String: String] {
+        let object: Any
+        do { object = try JSONSerialization.jsonObject(with: data) } catch {
+            throw Error.malformedIndex(path: path, reason: "invalid JSON: \(error.localizedDescription)")
+        }
+        guard let index = object as? [String: Any] else {
+            throw Error.malformedIndex(path: path, reason: "the top level is not an object")
+        }
+        guard let weightMap = index["weight_map"] as? [String: String] else {
+            throw Error.malformedIndex(path: path, reason: "missing or invalid weight_map object")
+        }
+        guard !weightMap.isEmpty else {
+            throw Error.malformedIndex(path: path, reason: "weight_map is empty")
+        }
+        for (tensor, fileName) in weightMap.sorted(by: { $0.key < $1.key }) {
+            guard !tensor.isEmpty, !fileName.isEmpty else {
+                throw Error.malformedIndex(
+                    path: path,
+                    reason: "weight_map contains an empty tensor name or shard filename")
+            }
+        }
+        return weightMap
+    }
+
     public init(dir: URL) throws {
         self.dir = dir
 
         // Refuses a directory that is not a checkpoint here, by name, before
         // any shard is looked for.
         let cfg = try Self.readConfig(inDirectory: dir)
+        // Refuses a checkpoint quantized by Hugging Face / ModelOpt tooling
+        // rather than by mlx-lm here, by name, before the mode is read and
+        // before any shard is looked for: with no `quantization` block it
+        // opened as plain unquantized weights.
+        try Self.checkHFQuantization(config: cfg) { Self.readHFQuantConfig(inDirectory: dir) }
         // Refuses a non-affine checkpoint here, before any shard is opened.
         let quant = try Self.quantization(fromConfig: cfg)
         defaultQuant = quant.default
         quantOverrides = quant.overrides
 
         let indexURL = dir.appendingPathComponent("model.safetensors.index.json")
-        if FileManager.default.fileExists(atPath: indexURL.path),
-           let index = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as? [String: Any],
-           let weightMap = index["weight_map"] as? [String: String] {
+        if FileManager.default.fileExists(atPath: indexURL.path) {
+            let indexData: Data
+            do { indexData = try Data(contentsOf: indexURL) } catch {
+                throw Error.malformedIndex(path: indexURL.path, reason: "cannot read: \(error.localizedDescription)")
+            }
+            let weightMap = try Self.parseShardIndex(data: indexData, path: indexURL.path)
             var fileIndex: [String: Int] = [:]
+            for fileName in Set(weightMap.values).sorted() {
+                fileIndex[fileName] = files.count
+                let url = dir.appendingPathComponent(fileName)
+                files.append(try SafetensorsFile(url: url))
+                fileURLs.append(url)
+            }
             for (tensor, fileName) in weightMap {
-                if fileIndex[fileName] == nil {
-                    fileIndex[fileName] = files.count
-                    let url = dir.appendingPathComponent(fileName)
-                    files.append(try SafetensorsFile(url: url))
-                    fileURLs.append(url)
-                }
                 tensorToFile[tensor] = fileIndex[fileName]!
             }
         } else {
@@ -220,6 +362,12 @@ public final class Checkpoint {
         // quantization tensor the affine layout has no place for, by name,
         // before a caller dequantizes the module around it.
         try Self.checkQuantTensors(names: tensorToFile.keys)
+        // mlx-vlm leaves Qwen4's norms zero-centered. mlx-lm folds in the
+        // one when it splits the n-gram shards into per-head tables. This
+        // layout marker also survives repacking without the language_model prefix.
+        if (try? QwenConfig.modelType(fromConfig: cfg))?.hasPrefix("qwen4") == true {
+            needsQwen4NormOffset = tensorToFile.keys.contains { $0.hasSuffix(".ngram_embedding.shards.0.weight") }
+        }
     }
 
     /// Multimodal checkpoints (qwen3_5_moe) prefix text weights with
@@ -233,6 +381,9 @@ public final class Checkpoint {
     public func contains(_ name: String) -> Bool { tensorToFile[resolve(name)] != nil }
 
     public var tensorNames: [String] { Array(tensorToFile.keys) }
+
+    /// Size of the shards on disk, headers included.
+    var byteCount: Int { files.reduce(0) { $0 + $1.byteCount } }
 
     /// Raw stored bytes + info, no conversion (for repacking).
     public func rawTensor(_ name: String) throws -> (info: SafetensorsFile.TensorInfo, bytes: Data) {
@@ -280,6 +431,10 @@ public final class Checkpoint {
         return Self.quantSpec(for: path, default: defaultQuant, overrides: quantOverrides)
     }
 
+    private static func matchesComponentSuffix(_ full: String, suffix: String) -> Bool {
+        !full.isEmpty && !suffix.isEmpty && (full == suffix || full.hasSuffix("." + suffix))
+    }
+
     /// The spec a quantized module resolves to under a parsed quantization
     /// block: the most specific override suffix (config keys omit shard
     /// prefixes), else the default. `quantSpec(for:)` applies it to an opened
@@ -287,10 +442,60 @@ public final class Checkpoint {
     /// fetched before any shard is read.
     public static func quantSpec(for path: String, default defaultQuant: QuantSpec?,
                                  overrides: [String: QuantSpec]) -> QuantSpec? {
-        for (key, spec) in overrides where path.hasSuffix(key) || key.hasSuffix(path) {
-            return spec
+        guard !path.isEmpty else { return defaultQuant }
+        if let exact = overrides[path] { return exact }
+
+        // A config key carrying a leading shard/container prefix (e.g.
+        // `language_model.model.layers.0.mlp.gate` for `model.layers.0.mlp.gate`)
+        // matches all components of `path`; prefer the minimal extra prefix
+        // deterministically.
+        var bestPrefixed: (key: String, spec: QuantSpec)? = nil
+        for (key, spec) in overrides where Self.matchesComponentSuffix(key, suffix: path) {
+            if let cur = bestPrefixed {
+                if key.count < cur.key.count || (key.count == cur.key.count && key < cur.key) {
+                    bestPrefixed = (key, spec)
+                }
+            } else {
+                bestPrefixed = (key, spec)
+            }
         }
+        if let bestPrefixed { return bestPrefixed.spec }
+
+        // Otherwise match the most specific `.`-delimited override suffix of `path`
+        // (e.g. `model.layers.0.mlp.gate` over `mlp.gate`, without letting `gate`
+        // match `shared_expert_gate` or `0.mlp.gate` match `10.mlp.gate`).
+        var bestSuffix: (key: String, spec: QuantSpec)? = nil
+        for (key, spec) in overrides where Self.matchesComponentSuffix(path, suffix: key) {
+            if let cur = bestSuffix {
+                if key.count > cur.key.count || (key.count == cur.key.count && key < cur.key) {
+                    bestSuffix = (key, spec)
+                }
+            } else {
+                bestSuffix = (key, spec)
+            }
+        }
+        if let bestSuffix { return bestSuffix.spec }
+
         return defaultQuant
+    }
+
+    private static func flattenedRowCount(for shape: [Int], tensor: String) throws -> Int {
+        var totalRows = 1
+        for dim in shape.dropLast() {
+            guard dim >= 0 else { throw Error.badShape(tensor) }
+            let (product, overflow) = totalRows.multipliedReportingOverflow(by: dim)
+            guard !overflow else { throw Error.badShape(tensor) }
+            totalRows = product
+        }
+        return totalRows
+    }
+
+    private static func elementCount(of info: SafetensorsFile.TensorInfo, tensor: String) throws -> Int {
+        guard let perElem = SafetensorsFile.bytesPerElement(info.dtype),
+              info.byteRange.count % perElem == 0 else {
+            throw Error.badShape(tensor)
+        }
+        return info.byteRange.count / perElem
     }
 
     /// Dequantized (or plain) weights for a linear/embedding module `path`,
@@ -311,7 +516,17 @@ public final class Checkpoint {
             return try dequantized(path, rowRange: rowRange)
         }
         let (f, wName) = try fileAndName(path + ".weight")
-        let rowLen = try f.info(wName).shape.last!
+        let wInfo = try f.info(wName)
+        let shape = wInfo.shape
+        guard let rowLen = shape.last, rowLen >= 0 else { throw Error.badShape(wName) }
+        let totalRows = try Self.flattenedRowCount(for: shape, tensor: wName)
+        guard rowRange.lowerBound >= 0, rowRange.upperBound <= totalRows else {
+            throw Error.badShape("\(wName): rowRange \(rowRange) out of bounds for \(totalRows) rows")
+        }
+        let (expectedElems, elemsOverflow) = totalRows.multipliedReportingOverflow(by: rowLen)
+        guard !elemsOverflow, try Self.elementCount(of: wInfo, tensor: wName) == expectedElems else {
+            throw Error.badShape(wName)
+        }
         return try f.floats(wName, elementRange: rowRange.lowerBound * rowLen..<rowRange.upperBound * rowLen)
     }
 
@@ -319,6 +534,13 @@ public final class Checkpoint {
     public func tensor(_ name: String) throws -> [Float] {
         let (f, n) = try fileAndName(name)
         return try f.floats(n)
+    }
+
+    /// Attention, indexer, hyper-connection and PLE norms only. The
+    /// linear-attention norm stores the actual scale in both layouts.
+    func normWeight(_ name: String) throws -> [Float] {
+        let values = try tensor(name)
+        return needsQwen4NormOffset ? values.map { 1 + $0 } : values
     }
 
     // MARK: - MLX affine dequantization
@@ -334,28 +556,61 @@ public final class Checkpoint {
             throw Error.unsupportedQuantMode(mode: spec.mode, module: path)
         }
         guard spec.bits == 4 || spec.bits == 8 else { throw Error.unsupportedBits(spec.bits) }
+        guard spec.groupSize > 0 else {
+            throw Error.badShape("\(path): group_size must be positive (got \(spec.groupSize))")
+        }
         let perWord = 32 / spec.bits
         let mask = UInt32((1 << spec.bits) - 1)
 
         let (f, wName) = try fileAndName(path + ".weight")
         let wInfo = try f.info(wName)
         let shape = wInfo.shape
-        guard let packedCols = shape.last else { throw Error.badShape(wName) }
-        let logicalCols = packedCols * perWord
-        let totalRows = shape.dropLast().reduce(1, *)
+        guard let packedCols = shape.last, packedCols >= 0 else { throw Error.badShape(wName) }
+        let (logicalCols, logicalColsOverflow) = packedCols.multipliedReportingOverflow(by: perWord)
+        guard !logicalColsOverflow else { throw Error.badShape(wName) }
+        guard logicalCols % spec.groupSize == 0 else {
+            throw Error.badShape("\(wName): logical width \(logicalCols) is not divisible by group_size \(spec.groupSize)")
+        }
+        let totalRows = try Self.flattenedRowCount(for: shape, tensor: wName)
         let rows = rowRange ?? 0..<totalRows
+        guard rows.lowerBound >= 0, rows.upperBound <= totalRows else {
+            throw Error.badShape("\(wName): rowRange \(rows) out of bounds for \(totalRows) rows")
+        }
 
-        let packed = try f.uint32s(wName, elementRange: rows.lowerBound * packedCols..<rows.upperBound * packedCols)
         let groupsPerRow = logicalCols / spec.groupSize
+        let (expectedWeightElems, weightElemsOverflow) = totalRows.multipliedReportingOverflow(by: packedCols)
+        let (expectedGroupElems, groupElemsOverflow) = totalRows.multipliedReportingOverflow(by: groupsPerRow)
+        guard !weightElemsOverflow, !groupElemsOverflow else { throw Error.badShape(wName) }
+        guard try Self.elementCount(of: wInfo, tensor: wName) == expectedWeightElems else {
+            throw Error.badShape("\(wName): element count does not match shape \(shape)")
+        }
+
         // Scales/biases can land in a different shard than the weight when a
         // module straddles a shard boundary — resolve each independently.
         let (sf, sName) = try fileAndName(path + ".scales")
         let (bf, bName) = try fileAndName(path + ".biases")
+        let sInfo = try sf.info(sName)
+        let bInfo = try bf.info(bName)
+        let sCount = try Self.elementCount(of: sInfo, tensor: sName)
+        guard sInfo.shape.last == groupsPerRow, sCount == expectedGroupElems else {
+            throw Error.badShape(
+                "\(sName): expected \(expectedGroupElems) elements (last dim \(groupsPerRow)) for \(wName) with group_size \(spec.groupSize), got shape \(sInfo.shape)")
+        }
+        let bCount = try Self.elementCount(of: bInfo, tensor: bName)
+        guard bInfo.shape.last == groupsPerRow, bCount == expectedGroupElems else {
+            throw Error.badShape(
+                "\(bName): expected \(expectedGroupElems) elements (last dim \(groupsPerRow)) for \(wName) with group_size \(spec.groupSize), got shape \(bInfo.shape)")
+        }
+
+        let rowCount = rows.count
+        let (outCount, outCountOverflow) = rowCount.multipliedReportingOverflow(by: logicalCols)
+        guard !outCountOverflow else { throw Error.badShape(wName) }
+
+        let packed = try f.uint32s(wName, elementRange: rows.lowerBound * packedCols..<rows.upperBound * packedCols)
         let scales = try sf.floats(sName, elementRange: rows.lowerBound * groupsPerRow..<rows.upperBound * groupsPerRow)
         let biases = try bf.floats(bName, elementRange: rows.lowerBound * groupsPerRow..<rows.upperBound * groupsPerRow)
 
-        let rowCount = rows.count
-        var out = [Float](repeating: 0, count: rowCount * logicalCols)
+        var out = [Float](repeating: 0, count: outCount)
         out.withUnsafeMutableBufferPointer { o in
             for r in 0..<rowCount {
                 for w in 0..<packedCols {

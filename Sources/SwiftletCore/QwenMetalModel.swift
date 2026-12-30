@@ -202,6 +202,32 @@ public final class QwenMetalModel {
     struct AttnGPU {
         var qProj, kProj, vProj, oProj: GPULinear
         var qNorm, kNorm: [Float]
+        /// Qwen4 QSA indexer: its projection on the GPU, its norms and key
+        /// blocks on the CPU (QwenCPUModel.indexerAppend / indexerPicks).
+        var indexer: IndexerGPU?
+    }
+
+    struct IndexerGPU {
+        var qkProj: GPULinear
+        var qNorm, kNorm: [Float]
+    }
+
+    /// Qwen4 gated residual. The per-stream inject rows can either follow
+    /// the low-rank rows in `down` or live in a separate projection.
+    struct HyperMixGPU {
+        var norm: MTLBuffer
+        var down, up: GPULinear
+        var inject: GPULinear?
+    }
+
+    /// Qwen4 n-gram embedding block (QwenCPUModel.PLEWeights). The table
+    /// rows are read on the CPU like an embedding row.
+    struct PLEGPU {
+        var table: NGramTable
+        var keyProj, valueProj: GPULinear
+        var normKey, normQuery, normConv, conv: MTLBuffer
+        /// The conv's last (kernel - 1) * dilation normed rows [row][residualWidth].
+        var hist: MTLBuffer
     }
 
     struct DeltaGPU {
@@ -391,6 +417,37 @@ public final class QwenMetalModel {
             scratchBudgetBytes: Self.prefillScratchBudgetBytes)
     }
 
+    /// Hidden rows a prefill sweep may hold, one buffer per chunk, released
+    /// with the prompt: 4,096 tokens on Qwen4-35B, whose rows are four
+    /// streams wide, and 16,384 on Qwen3.6-35B.
+    #if os(iOS)
+    static let prefillSweepBudgetBytes = 32 << 20
+    #else
+    static let prefillSweepBudgetBytes = 128 << 20
+    #endif
+
+    /// Tokens per sweep in place of the automatic choice (tests, A/B runs).
+    var prefillSweepOverride: Int?
+
+    /// Whole chunks whose hidden rows fit the budget, at least one.
+    static func prefillSweepTokens(chunk: Int, rowBytes: Int, budgetBytes: Int) -> Int {
+        max(1, budgetBytes / max(1, chunk * rowBytes)) * chunk
+    }
+
+    /// How many prompt tokens each layer runs over before the next layer.
+    /// A cache smaller than one pass over the layers has evicted a layer's
+    /// experts by the time the next chunk returns to it, so going chunk by
+    /// chunk reads nearly the whole model again per chunk (Qwen4-35B, 2 GB
+    /// cache, 8,674 tokens: 259 GB). A sweep reads them once. With every
+    /// expert resident there is nothing to save, and a sweep is one chunk.
+    func prefillSweepTokens(chunk: Int) -> Int {
+        if let o = prefillSweepOverride { return max(chunk, o) }
+        guard let cache = expertCache,
+              cache.slotCount < config.numHiddenLayers * config.numExperts else { return chunk }
+        return Self.prefillSweepTokens(
+            chunk: chunk, rowBytes: config.residualWidth * 4, budgetBytes: Self.prefillSweepBudgetBytes)
+    }
+
     // MARK: Fast path (split DeltaNet layout): one command buffer per layer.
     struct Regions {
         var x0 = 0, qkv = 0, z = 0, b = 0, a = 0, conv = 0, gb = 0
@@ -401,10 +458,18 @@ public final class QwenMetalModel {
         /// Next layer's router logits, scored on this layer's MoE input
         /// (router lookahead). Placed last so every other offset is unchanged.
         var routNext = 0
+        /// Qwen4, after every other region: the normed streams, the attention
+        /// and MoE mixes' down rows (kept apart: the MoE's inject is read one
+        /// buffer later), the gate and up rows, the n-gram block, and the
+        /// indexer's q/k row.
+        var hcNormed = 0, hcDownA = 0, hcDownM = 0, hcGate = 0, hcUp = 0
+        var pleEmb = 0, pleKey = 0, pleVal = 0, pleQuery = 0, pleGated = 0, pleNormed = 0
+        var idx = 0
         var total = 0
     }
     struct FastLayer {
-        var inputNorm, postNorm: MTLBuffer
+        /// nil for Qwen4, whose mixes norm the streams instead.
+        var inputNorm, postNorm: MTLBuffer?
         var convW, aLog, dtBias, deltaNormW: MTLBuffer?
         var hist, state: MTLBuffer?
         var sharedGateLin: GPULinear
@@ -416,11 +481,25 @@ public final class QwenMetalModel {
         var qNormW, kNormW: MTLBuffer?
         var kCache, vCache: MTLBuffer?
         var kvCapacity = 0
+        /// Qwen4: the mixes before the mixer and the MoE, and the n-gram
+        /// block on its layer.
+        var attnMix, mlpMix: HyperMixGPU?
+        var ple: PLEGPU?
     }
     var fastLayers: [FastLayer] = []
     var finalNormBuf: MTLBuffer?
+    /// Qwen4's final mixer, in place of the final norm.
+    var finalMixer: HyperMixGPU?
     var sBuf: MTLBuffer?
+    /// The hidden row: residualWidth floats (all of Qwen4's streams).
     var hBuf: MTLBuffer?
+    /// Qwen4 sparse attention: the picked positions and their K/V rows
+    /// gathered for the dense decode kernel; grown on demand.
+    var sparseIdxBuf, sparseKBuf, sparseVBuf: MTLBuffer?
+    var sparseRows = 0
+    /// The same for a prefill chunk: each token's picked positions, read in
+    /// place by the attend rather than gathered.
+    var prefillPicksBuf: MTLBuffer?
     var reg = Regions()
     var boundStateID: ObjectIdentifier?
     struct PendingMoE {
@@ -462,7 +541,8 @@ public final class QwenMetalModel {
                 : try store.gpuLinear(ckpt: ckpt, path: path)
         }
 
-        finalNorm = try ckpt.tensor("model.norm.weight")
+        // Qwen4 has no final norm: its final mixer norms the streams.
+        finalNorm = cfg.isQwen4 ? [] : try ckpt.tensor("model.norm.weight")
         lmHead = try denseLinear(cfg.tieWordEmbeddings ? "model.embed_tokens" : "lm_head")
 
         if qpackMode {
@@ -548,8 +628,8 @@ public final class QwenMetalModel {
                 sharedExpertGate: try ckpt.moduleWeight(p + "mlp.shared_expert_gate")
             )
             var layer = LayerGPU(
-                inputNorm: try ckpt.tensor(p + "input_layernorm.weight"),
-                postAttnNorm: try ckpt.tensor(p + "post_attention_layernorm.weight"),
+                inputNorm: cfg.isQwen4 ? [] : try ckpt.tensor(p + "input_layernorm.weight"),
+                postAttnNorm: cfg.isQwen4 ? [] : try ckpt.tensor(p + "post_attention_layernorm.weight"),
                 moe: moe
             )
             if cfg.isLinearLayer(i) {
@@ -577,9 +657,16 @@ public final class QwenMetalModel {
                     kProj: try denseLinear(p + "self_attn.k_proj"),
                     vProj: try denseLinear(p + "self_attn.v_proj"),
                     oProj: try denseLinear(p + "self_attn.o_proj"),
-                    qNorm: try ckpt.tensor(p + "self_attn.q_norm.weight"),
-                    kNorm: try ckpt.tensor(p + "self_attn.k_norm.weight")
+                    qNorm: try ckpt.normWeight(p + "self_attn.q_norm.weight"),
+                    kNorm: try ckpt.normWeight(p + "self_attn.k_norm.weight")
                 )
+                if cfg.indexer != nil {
+                    layer.attn!.indexer = IndexerGPU(
+                        qkProj: try denseLinear(p + "self_attn.indexer.index_qk_proj"),
+                        qNorm: try ckpt.normWeight(p + "self_attn.indexer.q_layernorm.weight"),
+                        kNorm: try ckpt.normWeight(p + "self_attn.indexer.k_layernorm.weight")
+                    )
+                }
             }
             layers.append(layer)
         }
@@ -637,22 +724,82 @@ public final class QwenMetalModel {
         o.sh = take(3 * shInter + D)
         o.shg = take(4)
         o.routNext = take(E)
+        if cfg.isQwen4 {
+            let W = cfg.residualWidth, R = cfg.hcLowRank, hc = cfg.hcCount
+            o.hcNormed = take(W)
+            o.hcDownA = take(R + hc)
+            o.hcDownM = take(R + hc)
+            o.hcGate = take(R)
+            o.hcUp = take(W)
+            if let n = cfg.ngram {
+                o.pleEmb = take(n.embedDim)
+                o.pleKey = take(W)
+                o.pleVal = take(D)
+                o.pleQuery = take(W)
+                o.pleGated = take(W)
+                o.pleNormed = take(W)
+            }
+            if let ix = cfg.indexer { o.idx = take((ix.heads + 1) * ix.headDim) }
+        }
         o.total = c
         reg = o
 
         let opts: MTLResourceOptions = [.storageModeShared, .hazardTrackingModeUntracked]
         sBuf = engine.device.makeBuffer(length: o.total * 4, options: opts)
-        hBuf = engine.device.makeBuffer(length: D * 4, options: opts)
-        finalNormBuf = engine.makeBuffer(finalNorm)
+        hBuf = engine.device.makeBuffer(length: cfg.residualWidth * 4, options: opts)
+
+        /// Every layer mix injects into the streams. The final mixer doesn't.
+        func hyperMix(_ p: String, injects: Bool) throws -> HyperMixGPU {
+            let norm = try ckpt.normWeight(p + "hc_norm.weight")
+            let down = try denseLinear(p + "input_mix_weight_down")
+            let up = try denseLinear(p + "input_mix_weight_up")
+            let W = cfg.residualWidth, R = cfg.hcLowRank
+            let inject = try injects && ckpt.contains(p + "block_inject_weight.weight")
+                ? denseLinear(p + "block_inject_weight") : nil
+            if let inject, inject.inDim != W || inject.outDim != cfg.hcCount {
+                throw Checkpoint.Error.badShape(p + "block_inject_weight")
+            }
+            guard norm.count == W, down.inDim == W,
+                  down.outDim == R + (injects && inject == nil ? cfg.hcCount : 0),
+                  up.inDim == R, up.outDim == W
+            else { throw Checkpoint.Error.badShape(p + "input_mix_weight_down") }
+            return HyperMixGPU(norm: engine.makeBuffer(norm), down: down, up: up, inject: inject)
+        }
+        if cfg.isQwen4 {
+            finalMixer = try hyperMix("model.hyper_connection_mixer.", injects: false)
+        } else {
+            finalNormBuf = engine.makeBuffer(finalNorm)
+        }
 
         for i in 0..<cfg.numHiddenLayers {
             let L = layers[i]
             let p = "model.layers.\(i)."
             var fl = FastLayer(
-                inputNorm: engine.makeBuffer(L.inputNorm),
-                postNorm: engine.makeBuffer(L.postAttnNorm),
+                inputNorm: cfg.isQwen4 ? nil : engine.makeBuffer(L.inputNorm),
+                postNorm: cfg.isQwen4 ? nil : engine.makeBuffer(L.postAttnNorm),
                 sharedGateLin: try denseLinear(p + "mlp.shared_expert_gate")
             )
+            if cfg.isQwen4 {
+                fl.attnMix = try hyperMix(p + "attn_hyper_connection.", injects: true)
+                fl.mlpMix = try hyperMix(p + "mlp_hyper_connection.", injects: true)
+            }
+            if let n = cfg.ngram, let pleIndex = n.layers.firstIndex(of: i) {
+                let pp = p + "ple."
+                guard let hist = engine.device.makeBuffer(
+                    length: n.convStateRows * cfg.residualWidth * 4, options: opts)
+                else { throw RuntimeError.kvCacheAllocationFailed(layer: i, rows: n.convStateRows) }
+                fl.ple = PLEGPU(
+                    table: try NGramTable(ckpt, prefix: pp + "ple_embedding.ngram_embedding.",
+                                          config: n, vocabSize: cfg.vocabSize, pleIndex: pleIndex),
+                    keyProj: try denseLinear(pp + "key_proj"),
+                    valueProj: try denseLinear(pp + "value_proj"),
+                    normKey: engine.makeBuffer(try ckpt.normWeight(pp + "norm_key.weight")),
+                    normQuery: engine.makeBuffer(try ckpt.normWeight(pp + "norm_query.weight")),
+                    normConv: engine.makeBuffer(try ckpt.normWeight(pp + "norm_conv.weight")),
+                    conv: engine.makeBuffer(try ckpt.tensor(pp + "conv1d.weight")),
+                    hist: hist
+                )
+            }
             if let d = L.delta {
                 fl.convW = engine.makeBuffer(d.conv)
                 fl.aLog = engine.makeBuffer(d.aLog)
@@ -681,13 +828,18 @@ public final class QwenMetalModel {
         // pressure valve must refuse such a request, not crash on it.
         let bytes = gb * 1_073_741_824
         guard bytes >= 0, let budget = Int(exactly: bytes.rounded(.down)) else { return }
-        guard let replacement = try? ExpertCache(
-            containerDir: ckpt.dir, device: engine.device, budgetBytes: budget
-        ) else { return }
-        replacement.trace = expertCache?.trace
-        replacement.bypassPageCache = expertCache?.bypassPageCache ?? false
-        replacement.policy = expertCache?.policy ?? .lru
-        expertCache = replacement
+        // Opening the replacement autoreleases its reader's file and JSON
+        // objects; drain them here rather than in the caller's pool, which a
+        // generation does not empty before its request ends.
+        autoreleasepool {
+            guard let replacement = try? ExpertCache(
+                containerDir: ckpt.dir, device: engine.device, budgetBytes: budget
+            ) else { return }
+            replacement.trace = expertCache?.trace
+            replacement.bypassPageCache = expertCache?.bypassPageCache ?? false
+            replacement.policy = expertCache?.policy ?? .lru
+            expertCache = replacement
+        }
     }
 
     /// The original name of `resizeCache(toGB:)`, kept for callers that only
@@ -731,7 +883,8 @@ public final class QwenMetalModel {
     private func beginStepCommandBuffer() -> (MTLCommandBuffer, MTLComputeCommandEncoder) {
         let setupStart = ProcessInfo.processInfo.systemUptime
         let cb = engine.queue.makeCommandBuffer()!
-        let enc = cb.makeComputeCommandEncoder()!
+        let enc = cb.makeComputeCommandEncoder(
+            dispatchType: engine.concurrentDispatch ? .concurrent : .serial)!
         if let counters = activeStepCounters {
             counters.gapCommandBufferSetupSeconds +=
                 max(0, ProcessInfo.processInfo.systemUptime - setupStart)
@@ -1000,6 +1153,23 @@ public final class QwenMetalModel {
     /// Cancellation exits by throwing, so StepMetrics is published through the
     /// same `defer` as any other failure with `completedWithoutThrow == false`.
     public func step(
+        _ tokens: [Int],
+        state: QwenCPUModel.DecodeState,
+        shouldCancel: () -> Bool
+    ) throws -> [Float] {
+        // What a step autoreleases (Metal hands out command buffers and
+        // encoders that way) keeps the buffers the step bound alive. A
+        // generation is one dispatch work item, and its pool empties no
+        // earlier than the end of that item (only once the queue goes idle
+        // when requests arrive back to back), so without a pool per call an
+        // expert cache replaced between tokens -- the memory-pressure valve
+        // -- would keep every slot resident for the rest of the request.
+        try autoreleasepool {
+            try stepInPool(tokens, state: state, shouldCancel: shouldCancel)
+        }
+    }
+
+    private func stepInPool(
         _ tokens: [Int],
         state: QwenCPUModel.DecodeState,
         shouldCancel: () -> Bool
@@ -1309,8 +1479,8 @@ public final class QwenMetalModel {
         var qh = Array(convOut[0..<keyDim])
         var kh = Array(convOut[keyDim..<2 * keyDim])
         let vh = Array(convOut[2 * keyDim..<convDim])
-        QwenCPUModel.rmsNorm(&qh, rows: nk, dim: dk, weight: nil, eps: 1e-6)
-        QwenCPUModel.rmsNorm(&kh, rows: nk, dim: dk, weight: nil, eps: 1e-6)
+        QwenCPUModel.rmsNorm(&qh, rows: nk, dim: dk, weight: nil, eps: cfg.deltaQKNormEps)
+        QwenCPUModel.rmsNorm(&kh, rows: nk, dim: dk, weight: nil, eps: cfg.deltaQKNormEps)
         let invScale = 1 / Float(dk).squareRoot()
         for i in 0..<qh.count { qh[i] *= invScale * invScale }
         for i in 0..<kh.count { kh[i] *= invScale }
@@ -1558,6 +1728,7 @@ extension QwenMetalModel {
         for fl in fastLayers {
             if let h = fl.hist { memset(h.contents(), 0, h.length) }
             if let st = fl.state { memset(st.contents(), 0, st.length) }
+            if let ple = fl.ple { memset(ple.hist.contents(), 0, ple.hist.length) }
         }
     }
 
@@ -1641,6 +1812,11 @@ extension QwenMetalModel {
     ) throws {
         let cfg = config
         let D = cfg.hiddenSize, shInter = cfg.sharedExpertIntermediateSize
+        if cfg.isQwen4 {
+            // Into every stream, by the MoE mix's inject weights.
+            try encWeightedAccumHC(enc, weights: weights, count: count, slot: slot)
+            return
+        }
         enc.setComputePipelineState(try engine.pipeline("weighted_accum"))
         var ap = SIMD8<UInt32>(UInt32(D), UInt32(count), UInt32(slot.base + reg.dexp),
                                UInt32(slot.base + reg.sh + 3 * shInter),
@@ -1677,14 +1853,18 @@ extension QwenMetalModel {
     private func encAttentionProjections(
         _ enc: MTLComputeCommandEncoder, attn: AttnGPU, fl: FastLayer, slot: TokenSlot
     ) throws {
-        try encNormCopy(enc, w: fl.inputNorm, dstOff: reg.x0, slot: slot)
+        try encMixerInput(enc, fl: fl, slot: slot)
         barrier(enc)
         let x0 = slot.base + reg.x0
-        try engine.encodeGemvs(enc, [
+        var jobs: [MetalEngine.GemvJob] = [
             .init(lin: attn.qProj, rows: attn.qProj.outDim, xOff: x0, yOff: slot.base + reg.qout),
             .init(lin: attn.kProj, rows: attn.kProj.outDim, xOff: x0, yOff: slot.base + reg.knew),
             .init(lin: attn.vProj, rows: attn.vProj.outDim, xOff: x0, yOff: slot.base + reg.vnew),
-        ], x: slot.scratch, y: slot.scratch, batch: batchGemvs)
+        ]
+        if let idx = attn.indexer {
+            jobs.append(.init(lin: idx.qkProj, rows: idx.qkProj.outDim, xOff: x0, yOff: slot.base + reg.idx))
+        }
+        try engine.encodeGemvs(enc, jobs, x: slot.scratch, y: slot.scratch, batch: batchGemvs)
     }
 
     /// Attention: output projection and residual add into the slot's hidden row.
@@ -1702,7 +1882,11 @@ extension QwenMetalModel {
     private func encRouterProbe(
         _ enc: MTLComputeCommandEncoder, moeGate: GPULinear, fl: FastLayer, slot: TokenSlot
     ) throws {
-        try encNormCopy(enc, w: fl.postNorm, dstOff: reg.xmoe, slot: slot)
+        if let mix = fl.mlpMix {
+            try encHyperMix(enc, mix, downOff: reg.hcDownM, dstOff: reg.xmoe, slot: slot)
+        } else {
+            try encNormCopy(enc, w: fl.postNorm!, dstOff: reg.xmoe, slot: slot)
+        }
         barrier(enc)
         try engine.encodeGemv(enc, moeGate, x: slot.scratch, xOff: slot.base + reg.xmoe,
             y: slot.scratch, yOff: slot.base + reg.rout)
@@ -1743,6 +1927,13 @@ extension QwenMetalModel {
 
     /// Final norm + vocabulary projection for the slot's hidden row.
     private func encFinalLMHead(_ enc: MTLComputeCommandEncoder, slot: TokenSlot) throws {
+        if let mixer = finalMixer {
+            try encHyperMix(enc, mixer, downOff: reg.hcDownA, dstOff: reg.x0, slot: slot)
+            barrier(enc)
+            try engine.encodeGemv(enc, lmHead, x: slot.scratch, xOff: slot.base + reg.x0,
+                y: logitsBuf, yOff: 0)
+            return
+        }
         enc.setComputePipelineState(try engine.pipeline("norm_copy"))
         var np = NormParams(rows: 1, dim: UInt32(config.hiddenSize), eps: Float(config.rmsNormEps),
                             hasWeight: 1, scale: 1, off: UInt32(slot.base + reg.x0))
@@ -1770,8 +1961,11 @@ extension QwenMetalModel {
         }
 
         let h0 = try embeddingRow(token)
-        h0.withUnsafeBufferPointer {
-            hBuf!.contents().copyMemory(from: $0.baseAddress!, byteCount: D * 4)
+        // Every residual stream starts from the embedding (Qwen4 has 4).
+        for k in 0..<cfg.hcCount {
+            h0.withUnsafeBufferPointer {
+                hBuf!.contents().advanced(by: k * D * 4).copyMemory(from: $0.baseAddress!, byteCount: D * 4)
+            }
         }
 
         let slot = legacySlot
@@ -1783,6 +1977,9 @@ extension QwenMetalModel {
             try checkGenerationCancellation(shouldCancel)
             let L = layers[li]
             let fl = fastLayers[li]
+            // Qwen4's n-gram block reads its table rows on the CPU, like an
+            // embedding row, before the layer's buffer is encoded.
+            let pleRows = try fl.ple.map { try pleEmbeddingRows($0, tokens: [token], layer: li, state: state) }
 
             if let delta = L.delta {
                 let (cb, enc) = beginStepCommandBuffer()
@@ -1791,6 +1988,7 @@ extension QwenMetalModel {
                     pending = nil
                 }
                 try phase(.delta) {
+                    if let ple = fl.ple, let rows = pleRows { try encPLE(enc, ple, rows: rows, slot: slot) }
                     try encDeltaCore(enc, delta: delta, fl: fl, slot: slot)
                 }
                 try phase(.router) {
@@ -1806,29 +2004,65 @@ extension QwenMetalModel {
                 // GPU-resident cache, causal attention over it, out-proj +
                 // residual, then the router probe.
                 let attn = L.attn!
-                try ensureKVCapacity(li, rows: state.position + 1)
+                let position = state.position
+                // Qwen4 past the indexer's budget: the query reads only the
+                // key blocks the indexer picks, scored on the CPU between
+                // two buffers. Until then attention is the dense causal one.
+                let sparse = attn.indexer != nil && sparseAttention(position: position)
+                try ensureKVCapacity(li, rows: position + 1)
                 let (cb, enc) = beginStepCommandBuffer()
                 if let p = pending {
                     try phase(.moe) { try encodePendingMoE(enc, p, slot: slot) }
                     pending = nil
                 }
                 try phase(.attention) {
+                    if let ple = fl.ple, let rows = pleRows { try encPLE(enc, ple, rows: rows, slot: slot) }
                     try encAttentionProjections(enc, attn: attn, fl: fl, slot: slot)
                     barrier(enc)
-                    try encAttentionPrep(enc, layer: li, position: state.position, slot: slot)
+                    try encAttentionPrep(enc, layer: li, position: position, slot: slot)
                     barrier(enc)
-                    try encAttentionAttend(enc, layer: li, kvLen: state.position + 1, slot: slot)
-                    barrier(enc)
-                    try encAttentionFinish(enc, attn: attn, slot: slot)
+                    if !sparse {
+                        try encAttentionAttend(enc, layer: li, kvLen: position + 1, slot: slot)
+                        barrier(enc)
+                        try encAttentionFinish(enc, attn: attn, slot: slot)
+                    }
                 }
-                try phase(.router) {
-                    try encRouterProbe(enc, moeGate: L.moe.gate, fl: fl, slot: slot)
-                    try encLookahead(enc, layer: li, slot: slot)
+                if !sparse {
+                    try phase(.router) {
+                        try encRouterProbe(enc, moeGate: L.moe.gate, fl: fl, slot: slot)
+                        try encLookahead(enc, layer: li, slot: slot)
+                    }
                 }
                 enc.endEncoding()
                 commitAndWait(cb)
+                if let indexer = attn.indexer {
+                    let ix = cfg.indexer!
+                    let qk = readSlot(slot, reg.idx, (ix.heads + 1) * ix.headDim)
+                    QwenCPUModel.indexerAppend(
+                        qk: qk, S: 1, past: position, config: cfg, kNorm: indexer.kNorm,
+                        keys: &state.indexerKeys[li, default: []],
+                        blocks: &state.indexerBlockKeys[li, default: []])
+                    if sparse {
+                        let picks = QwenCPUModel.indexerPicks(
+                            qk: qk, S: 1, past: position, config: cfg, qNorm: indexer.qNorm,
+                            blocks: state.indexerBlockKeys[li] ?? [])[0] ?? Array(0...position)
+                        try checkGenerationCancellation(shouldCancel)
+                        let (cb2, enc2) = beginStepCommandBuffer()
+                        try phase(.attention) {
+                            try encSparseAttend(enc2, layer: li, positions: picks, slot: slot)
+                            barrier(enc2)
+                            try encAttentionFinish(enc2, attn: attn, slot: slot)
+                        }
+                        try phase(.router) {
+                            try encRouterProbe(enc2, moeGate: L.moe.gate, fl: fl, slot: slot)
+                            try encLookahead(enc2, layer: li, slot: slot)
+                        }
+                        enc2.endEncoding()
+                        commitAndWait(cb2)
+                    }
+                }
                 gapScope(\.gapKVMirrorSeconds) {
-                    appendKVMirror(state, layer: li, position: state.position, count: 1)
+                    appendKVMirror(state, layer: li, position: position, count: 1)
                 }
                 try checkGenerationCancellation(shouldCancel)
             }
@@ -1882,7 +2116,7 @@ extension QwenMetalModel {
     private func encDeltaCore(
         _ enc: MTLComputeCommandEncoder, delta: DeltaGPU, fl: FastLayer, slot: TokenSlot
     ) throws {
-        try encNormCopy(enc, w: fl.inputNorm, dstOff: reg.x0, slot: slot)
+        try encMixerInput(enc, fl: fl, slot: slot)
         barrier(enc)
         try engine.encodeGemvs(enc, deltaInProjections(delta).map {
             .init(lin: $0.lin, rows: $0.lin.outDim, xOff: slot.base + reg.x0, yOff: slot.base + $0.dst)
@@ -2010,9 +2244,9 @@ extension QwenMetalModel {
         let nk = cfg.linearNumKeyHeads, dk = cfg.linearKeyHeadDim
         let invScale = 1 / Float(dk).squareRoot()
         try encRMSNorm(enc, off: reg.conv, rows: nk, dim: dk, w: nil,
-                       scale: invScale * invScale, eps: 1e-6, slot: slot)
+                       scale: invScale * invScale, eps: cfg.deltaQKNormEps, slot: slot)
         try encRMSNorm(enc, off: reg.conv + cfg.keyDim, rows: nk, dim: dk, w: nil,
-                       scale: invScale, eps: 1e-6, slot: slot)
+                       scale: invScale, eps: cfg.deltaQKNormEps, slot: slot)
     }
 
     /// One gated_delta_step dispatch scanning `steps` timesteps from the
@@ -2043,7 +2277,8 @@ extension QwenMetalModel {
         )
     }
 
-    /// Gated RMSNorm * silu(z) per v-head, y rows read at `yOff` in `data`.
+    /// Gated RMSNorm * silu(z) per v-head (sigmoid(z) for Qwen4), y rows
+    /// read at `yOff` in `data`.
     private func encGatedNormMul(
         _ enc: MTLComputeCommandEncoder, fl: FastLayer, data: MTLBuffer,
         yOff: Int, zOff: Int, outOff: Int
@@ -2051,9 +2286,13 @@ extension QwenMetalModel {
         let cfg = config
         let nv = cfg.linearNumValueHeads, dv = cfg.linearValueHeadDim
         enc.setComputePipelineState(try engine.pipeline("gated_norm_mul"))
-        struct GNP { var nv: UInt32; var dv: UInt32; var eps: Float; var yOff: UInt32; var zOff: UInt32; var outOff: UInt32 }
+        struct GNP {
+            var nv: UInt32; var dv: UInt32; var eps: Float; var yOff: UInt32; var zOff: UInt32; var outOff: UInt32
+            var sigmoidGate: UInt32
+        }
         var gp = GNP(nv: UInt32(nv), dv: UInt32(dv), eps: Float(cfg.rmsNormEps),
-                     yOff: UInt32(yOff), zOff: UInt32(zOff), outOff: UInt32(outOff))
+                     yOff: UInt32(yOff), zOff: UInt32(zOff), outOff: UInt32(outOff),
+                     sigmoidGate: cfg.deltaGateActivation == .sigmoid ? 1 : 0)
         enc.setBuffer(data, offset: 0, index: 0)
         enc.setBuffer(fl.deltaNormW!, offset: 0, index: 1)
         setBytesParams(enc, &gp, index: 2)
@@ -2063,12 +2302,281 @@ extension QwenMetalModel {
     /// h[slot] += the slot's reg.r row (a mixer's output-projection result).
     private func encResidualAdd(_ enc: MTLComputeCommandEncoder, slot: TokenSlot) throws {
         let D = config.hiddenSize
+        if config.isQwen4 {
+            // Into every stream, by the attention mix's inject weights.
+            try encInject(enc, downOff: reg.hcDownA, xOff: reg.r, slot: slot)
+            return
+        }
         enc.setComputePipelineState(try engine.pipeline("add_inplace"))
         var p = SIMD2<UInt32>(UInt32(D), UInt32(slot.base + reg.r))
         enc.setBuffer(slot.hidden, offset: slot.hiddenByteOffset, index: 0)
         enc.setBuffer(slot.scratch, offset: 0, index: 1)
         setBytesParams(enc, &p, index: 2)
         dispatchN(enc, D)
+    }
+
+    // MARK: - Qwen4 residual streams, n-gram block, sparse attention
+
+    /// The mixer's input in x0: the input norm of the hidden row, or for
+    /// Qwen4 the attention mix of its streams.
+    private func encMixerInput(_ enc: MTLComputeCommandEncoder, fl: FastLayer, slot: TokenSlot) throws {
+        if let mix = fl.attnMix {
+            try encHyperMix(enc, mix, downOff: reg.hcDownA, dstOff: reg.x0, slot: slot)
+        } else {
+            try encNormCopy(enc, w: fl.inputNorm!, dstOff: reg.x0, slot: slot)
+        }
+    }
+
+    /// A 2-D elementwise dispatch: `width` threads per token, `tokens` rows.
+    private func dispatch2D(_ enc: MTLComputeCommandEncoder, width: Int, tokens: Int) {
+        engine.dispatchThreads(
+            enc, threads: MTLSize(width: width, height: tokens, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(64, width), height: 1, depth: 1)
+        )
+    }
+
+    /// Token-batched GEMV over `tokens` slots from `slot` on: token t reads
+    /// `src` and writes `dst` one Regions stride further per token.
+    private func encSlotGemv(
+        _ enc: MTLComputeCommandEncoder, _ lin: GPULinear, src: Int, dst: Int,
+        slot: TokenSlot, tokens n: Int
+    ) throws {
+        try engine.encodeGemvBatch(
+            enc, lin, x: slot.scratch, y: slot.scratch,
+            slots: (0..<n).map { t in
+                (xOff: slot.base + t * reg.total + src, yOff: slot.base + t * reg.total + dst)
+            })
+    }
+
+    /// Each residual stream of `tokens` rows of `src` (rows `srcStride`
+    /// floats apart) RMS-normed on its own, times the residualWidth-long
+    /// `weight`, into the `dstOff` region of each token's slot.
+    private func encStreamNorm(
+        _ enc: MTLComputeCommandEncoder, src: MTLBuffer, srcByteOffset: Int, srcStride: Int,
+        weight: MTLBuffer, dstOff: Int, slot: TokenSlot, tokens n: Int
+    ) throws {
+        let cfg = config
+        enc.setComputePipelineState(try engine.pipeline("stream_norm"))
+        struct P {
+            var streams: UInt32; var dim: UInt32; var eps: Float
+            var dstOff: UInt32; var dstStride: UInt32; var srcStride: UInt32
+        }
+        var p = P(streams: UInt32(cfg.hcCount), dim: UInt32(cfg.hiddenSize), eps: Float(cfg.rmsNormEps),
+                  dstOff: UInt32(slot.base + dstOff), dstStride: UInt32(reg.total), srcStride: UInt32(srcStride))
+        enc.setBuffer(src, offset: srcByteOffset, index: 0)
+        enc.setBuffer(slot.scratch, offset: 0, index: 1)
+        enc.setBuffer(weight, offset: 0, index: 2)
+        setBytesParams(enc, &p, index: 3)
+        dispatchRows(enc, rows: cfg.hcCount * n)
+    }
+
+    /// Qwen4 gated residual (QwenCPUModel.hyperMixForward) for `tokens`
+    /// tokens from `slot` on (hidden rows residualWidth apart): the normed
+    /// streams, the down rows into `downOff` (the inject weights stay there
+    /// for the sublayer's add), the gate, the up, and the mean of the gated
+    /// streams into `dstOff`. Callers barrier after it, as after a norm copy.
+    private func encHyperMix(
+        _ enc: MTLComputeCommandEncoder, _ mix: HyperMixGPU, downOff: Int, dstOff: Int,
+        slot: TokenSlot, tokens n: Int = 1
+    ) throws {
+        let cfg = config
+        let D = cfg.hiddenSize, hc = cfg.hcCount, R = cfg.hcLowRank
+        let base = slot.base, stride = UInt32(reg.total)
+        try encStreamNorm(enc, src: slot.hidden, srcByteOffset: slot.hiddenByteOffset,
+                          srcStride: cfg.residualWidth, weight: mix.norm, dstOff: reg.hcNormed,
+                          slot: slot, tokens: n)
+        barrier(enc)
+        try encSlotGemv(enc, mix.down, src: reg.hcNormed, dst: downOff, slot: slot, tokens: n)
+        if let inject = mix.inject {
+            // Write the extra rows in place, keeping both projections quantized.
+            try encSlotGemv(enc, inject, src: reg.hcNormed, dst: downOff + R, slot: slot, tokens: n)
+        }
+        barrier(enc)
+        enc.setComputePipelineState(try engine.pipeline("hc_gate"))
+        struct G { var R: UInt32; var streams: UInt32; var downOff: UInt32; var dstOff: UInt32; var stride: UInt32 }
+        var gp = G(R: UInt32(R), streams: UInt32(hc), downOff: UInt32(base + downOff),
+                   dstOff: UInt32(base + reg.hcGate), stride: stride)
+        enc.setBuffer(slot.scratch, offset: 0, index: 0)
+        setBytesParams(enc, &gp, index: 1)
+        dispatch2D(enc, width: R, tokens: n)
+        barrier(enc)
+        try encSlotGemv(enc, mix.up, src: reg.hcGate, dst: reg.hcUp, slot: slot, tokens: n)
+        barrier(enc)
+        enc.setComputePipelineState(try engine.pipeline("hc_combine"))
+        struct C {
+            var D: UInt32; var streams: UInt32; var upOff: UInt32; var normedOff: UInt32
+            var dstOff: UInt32; var stride: UInt32
+        }
+        var cp = C(D: UInt32(D), streams: UInt32(hc), upOff: UInt32(base + reg.hcUp),
+                   normedOff: UInt32(base + reg.hcNormed), dstOff: UInt32(base + dstOff), stride: stride)
+        enc.setBuffer(slot.scratch, offset: 0, index: 0)
+        setBytesParams(enc, &cp, index: 1)
+        dispatch2D(enc, width: D, tokens: n)
+    }
+
+    /// h += each token's sublayer output (`xOff`) in every stream, by the
+    /// inject weights the mix left after its low-rank rows at `downOff`.
+    private func encInject(
+        _ enc: MTLComputeCommandEncoder, downOff: Int, xOff: Int, slot: TokenSlot, tokens n: Int = 1
+    ) throws {
+        let cfg = config
+        enc.setComputePipelineState(try engine.pipeline("hc_inject"))
+        struct P {
+            var D: UInt32; var streams: UInt32; var injOff: UInt32; var xOff: UInt32
+            var stride: UInt32; var hStride: UInt32
+        }
+        var p = P(D: UInt32(cfg.hiddenSize), streams: UInt32(cfg.hcCount),
+                  injOff: UInt32(slot.base + downOff + cfg.hcLowRank), xOff: UInt32(slot.base + xOff),
+                  stride: UInt32(reg.total), hStride: UInt32(cfg.residualWidth))
+        enc.setBuffer(slot.hidden, offset: slot.hiddenByteOffset, index: 0)
+        enc.setBuffer(slot.scratch, offset: 0, index: 1)
+        setBytesParams(enc, &p, index: 2)
+        dispatch2D(enc, width: cfg.hiddenSize, tokens: n)
+    }
+
+    /// The MoE combine for `tokens` tokens added to every stream by the MoE
+    /// mix's inject weights; `weights` holds each token's K weights in turn.
+    private func encWeightedAccumHC(
+        _ enc: MTLComputeCommandEncoder, weights: [Float], count: Int, slot: TokenSlot, tokens n: Int = 1
+    ) throws {
+        let cfg = config
+        let shInter = cfg.sharedExpertIntermediateSize
+        enc.setComputePipelineState(try engine.pipeline("weighted_accum_hc"))
+        struct P {
+            var D: UInt32; var K: UInt32; var dBase: UInt32; var shOff: UInt32; var gateOff: UInt32
+            var streams: UInt32; var injOff: UInt32; var stride: UInt32; var hStride: UInt32
+        }
+        var p = P(D: UInt32(cfg.hiddenSize), K: UInt32(count), dBase: UInt32(slot.base + reg.dexp),
+                  shOff: UInt32(slot.base + reg.sh + 3 * shInter), gateOff: UInt32(slot.base + reg.shg),
+                  streams: UInt32(cfg.hcCount), injOff: UInt32(slot.base + reg.hcDownM + cfg.hcLowRank),
+                  stride: UInt32(reg.total), hStride: UInt32(cfg.residualWidth))
+        enc.setBuffer(slot.hidden, offset: slot.hiddenByteOffset, index: 0)
+        enc.setBuffer(slot.scratch, offset: 0, index: 1)
+        setBytesParams(enc, &p, index: 2)
+        weights.withUnsafeBufferPointer {
+            enc.setBytes($0.baseAddress!, length: max(1, $0.count) * 4, index: 3)
+        }
+        dispatch2D(enc, width: cfg.hiddenSize, tokens: n)
+    }
+
+    /// Each token's n-gram table rows for a PLE layer, advancing the
+    /// session's n-gram history; timed with the embedding lookups.
+    private func pleEmbeddingRows(
+        _ ple: PLEGPU, tokens: [Int], layer li: Int, state: QwenCPUModel.DecodeState
+    ) throws -> [[Float]] {
+        let n = config.ngram!
+        return try gapScope(\.gapEmbeddingSeconds) {
+            var previous = state.ngramPrevious[li] ?? [Int](repeating: n.eosTokenId, count: n.ngramSize - 1)
+            let rows = try tokens.map {
+                try ple.table.embedding(token: $0, previous: &previous)
+            }
+            state.ngramPrevious[li] = previous
+            return rows
+        }
+    }
+
+    /// Qwen4 n-gram block (QwenCPUModel.pleForward) for one token's slot or a
+    /// chunk's slots in order, ending on a barrier: the table rows (copied
+    /// into the scratch while no buffer uses it) give the key and value, each
+    /// stream's normed state gates the value, and the dilated conv over the
+    /// normed gated rows is added with them to the hidden rows.
+    private func encPLE(
+        _ enc: MTLComputeCommandEncoder, _ ple: PLEGPU, rows: [[Float]], slot: TokenSlot
+    ) throws {
+        let cfg = config
+        let ng = cfg.ngram!
+        let D = cfg.hiddenSize, W = cfg.residualWidth, hc = cfg.hcCount
+        let base = slot.base, n = rows.count
+        for (t, row) in rows.enumerated() {
+            precondition(row.count == ng.embedDim)
+            row.withUnsafeBufferPointer {
+                slot.scratch.contents().advanced(by: (base + t * reg.total + reg.pleEmb) * 4)
+                    .copyMemory(from: $0.baseAddress!, byteCount: ng.embedDim * 4)
+            }
+        }
+        try encSlotGemv(enc, ple.keyProj, src: reg.pleEmb, dst: reg.pleKey, slot: slot, tokens: n)
+        try encSlotGemv(enc, ple.valueProj, src: reg.pleEmb, dst: reg.pleVal, slot: slot, tokens: n)
+        try encStreamNorm(enc, src: slot.hidden, srcByteOffset: slot.hiddenByteOffset, srcStride: W,
+                          weight: ple.normQuery, dstOff: reg.pleQuery, slot: slot, tokens: n)
+        barrier(enc)
+        try encStreamNorm(enc, src: slot.scratch, srcByteOffset: (base + reg.pleKey) * 4, srcStride: reg.total,
+                          weight: ple.normKey, dstOff: reg.pleKey, slot: slot, tokens: n)
+        barrier(enc)
+        enc.setComputePipelineState(try engine.pipeline("ple_gate"))
+        var gp = SIMD8<UInt32>(UInt32(D), UInt32(hc), UInt32(base + reg.pleKey), UInt32(base + reg.pleQuery),
+                               UInt32(base + reg.pleVal), UInt32(base + reg.pleGated), UInt32(reg.total), 0)
+        enc.setBuffer(slot.scratch, offset: 0, index: 0)
+        setBytesParams(enc, &gp, index: 1)
+        dispatchRows(enc, rows: hc * n)
+        barrier(enc)
+        try encStreamNorm(enc, src: slot.scratch, srcByteOffset: (base + reg.pleGated) * 4, srcStride: reg.total,
+                          weight: ple.normConv, dstOff: reg.pleNormed, slot: slot, tokens: n)
+        barrier(enc)
+        enc.setComputePipelineState(try engine.pipeline("ple_conv_scan"))
+        var cp = SIMD8<UInt32>(UInt32(W), UInt32(ng.convKernelSize), UInt32(ng.convDilation),
+                               UInt32(base + reg.pleNormed), UInt32(base + reg.pleGated),
+                               UInt32(reg.total), UInt32(W), UInt32(n))
+        enc.setBuffer(slot.hidden, offset: slot.hiddenByteOffset, index: 0)
+        enc.setBuffer(slot.scratch, offset: 0, index: 1)
+        enc.setBuffer(ple.hist, offset: 0, index: 2)
+        enc.setBuffer(ple.conv, offset: 0, index: 3)
+        setBytesParams(enc, &cp, index: 4)
+        dispatchN(enc, W)
+        barrier(enc)
+    }
+
+    /// Whether the query at `position` reads picked key blocks only: past
+    /// the indexer's budget, with more complete blocks than it picks
+    /// (QwenCPUModel.indexerSelect).
+    func sparseAttention(position: Int) -> Bool {
+        guard let ix = config.indexer else { return false }
+        return position + 1 > ix.budget && (position + 1) / ix.compressRatio > ix.blockTopK
+    }
+
+    /// Grows the sparse-attention gather buffers to `rows` positions.
+    private func ensureSparseCapacity(_ rows: Int) throws {
+        if sparseRows >= rows { return }
+        let opts: MTLResourceOptions = [.storageModeShared, .hazardTrackingModeUntracked]
+        guard let i = engine.device.makeBuffer(length: rows * 4, options: opts),
+              let k = engine.device.makeBuffer(length: rows * kvRowFloats * 4, options: opts),
+              let v = engine.device.makeBuffer(length: rows * kvRowFloats * 4, options: opts)
+        else { throw RuntimeError.kvCacheAllocationFailed(layer: -1, rows: rows) }
+        sparseIdxBuf = i
+        sparseKBuf = k
+        sparseVBuf = v
+        sparseRows = rows
+    }
+
+    /// Attention over the picked cache positions only: their K/V rows
+    /// gathered to the front of the sparse buffers, then the dense decode
+    /// kernel over those rows into the slot's att region.
+    private func encSparseAttend(
+        _ enc: MTLComputeCommandEncoder, layer li: Int, positions: [Int], slot: TokenSlot
+    ) throws {
+        let cfg = config
+        try ensureSparseCapacity(positions.count)
+        let ids = sparseIdxBuf!.contents().bindMemory(to: UInt32.self, capacity: positions.count)
+        for (i, p) in positions.enumerated() { ids[i] = UInt32(p) }
+        let fl = fastLayers[li]
+        enc.setComputePipelineState(try engine.pipeline("kv_gather"))
+        var gp = SIMD2<UInt32>(UInt32(positions.count), UInt32(kvRowFloats))
+        enc.setBuffer(fl.kCache!, offset: 0, index: 0)
+        enc.setBuffer(fl.vCache!, offset: 0, index: 1)
+        enc.setBuffer(sparseKBuf!, offset: 0, index: 2)
+        enc.setBuffer(sparseVBuf!, offset: 0, index: 3)
+        enc.setBuffer(sparseIdxBuf!, offset: 0, index: 4)
+        setBytesParams(enc, &gp, index: 5)
+        engine.dispatchThreads(
+            enc, threads: MTLSize(width: 32, height: positions.count, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        barrier(enc)
+        try engine.encodeAttnDecode(
+            enc, data: slot.scratch, kCache: sparseKBuf!, vCache: sparseVBuf!,
+            heads: cfg.numAttentionHeads, kvHeads: cfg.numKeyValueHeads,
+            headDim: cfg.headDim, kvLen: positions.count,
+            qOff: slot.base + reg.qprep, qoutOff: slot.base + reg.qout,
+            outOff: slot.base + reg.att
+        )
     }
 
     // MARK: - S2 GPU-resident KV cache
@@ -2210,6 +2718,8 @@ extension QwenMetalModel {
         var union: [Int]
         var buffers: [Int: MTLBuffer]
         var perToken: [(picks: [(Int, Float)], weights: [Float])]
+        /// The chunk's hidden rows, which the experts' output is added to.
+        var hidden: MTLBuffer
     }
 
     /// Where the chunked DeltaNet recurrence stages its contiguous
@@ -2244,7 +2754,7 @@ extension QwenMetalModel {
         stage.b = take(cfg.linearNumValueHeads)
         stage.y = take(cfg.valueDim)
         guard let scratch = engine.device.makeBuffer(length: floats * 4, options: opts),
-              let hidden = engine.device.makeBuffer(length: n * cfg.hiddenSize * 4, options: opts)
+              let hidden = engine.device.makeBuffer(length: n * cfg.residualWidth * 4, options: opts)
         else { return false }
         prefillScratchBuf = scratch
         prefillHiddenBuf = hidden
@@ -2255,7 +2765,7 @@ extension QwenMetalModel {
 
     private func prefillSlot(_ t: Int) -> TokenSlot {
         TokenSlot(scratch: prefillScratchBuf!, base: t * reg.total,
-                  hidden: prefillHiddenBuf!, hiddenByteOffset: t * config.hiddenSize * 4)
+                  hidden: prefillHiddenBuf!, hiddenByteOffset: t * config.residualWidth * 4)
     }
 
     /// Offset table for one token-batched projection: chunk token t reads
@@ -2284,8 +2794,22 @@ extension QwenMetalModel {
             dstOff: dstOff, dstStride: reg.total, tokens: n)
     }
 
+    /// The mixer input for every chunk token: the batched input norm, or
+    /// for Qwen4 the attention mix.
+    private func encChunkMixerInput(_ enc: MTLComputeCommandEncoder, fl: FastLayer, tokens n: Int) throws {
+        if let mix = fl.attnMix {
+            try encHyperMix(enc, mix, downOff: reg.hcDownA, dstOff: reg.x0, slot: prefillSlot(0), tokens: n)
+        } else {
+            try encChunkNormCopy(enc, w: fl.inputNorm!, dstOff: reg.x0, tokens: n)
+        }
+    }
+
     /// Residual adds for every chunk token as one add_inplace_batch.
     private func encChunkResidualAdd(_ enc: MTLComputeCommandEncoder, tokens n: Int) throws {
+        if config.isQwen4 {
+            try encInject(enc, downOff: reg.hcDownA, xOff: reg.r, slot: prefillSlot(0), tokens: n)
+            return
+        }
         if n == 1 {
             try encResidualAdd(enc, slot: prefillSlot(0))
             return
@@ -2364,52 +2888,133 @@ extension QwenMetalModel {
             slotStride: reg.total, tokens: n)
     }
 
+    /// Writes a sparse chunk's row lists, one per token, growing the buffer
+    /// on demand. Only called between command buffers.
+    private func writePrefillPicks(_ picks: [[Int]]) throws {
+        let bytes = MetalEngine.pickListLength(picks) * 4
+        if (prefillPicksBuf?.length ?? 0) < bytes {
+            guard let buffer = engine.device.makeBuffer(
+                length: bytes, options: [.storageModeShared, .hazardTrackingModeUntracked])
+            else { throw RuntimeError.kvCacheAllocationFailed(layer: -1, rows: bytes / 4) }
+            prefillPicksBuf = buffer
+        }
+        MetalEngine.writePickList(picks, to: prefillPicksBuf!)
+    }
+
+    /// Reads the chunk's indexer rows back and appends their keys to the
+    /// layer's indexer state; returns the rows, whose queries pick blocks.
+    private func appendIndexerKeys(
+        _ indexer: IndexerGPU, layer li: Int, basePosition: Int, tokens n: Int,
+        state: QwenCPUModel.DecodeState
+    ) -> [Float] {
+        let ix = config.indexer!
+        let qk = (0..<n).flatMap { readSlot(prefillSlot($0), reg.idx, (ix.heads + 1) * ix.headDim) }
+        QwenCPUModel.indexerAppend(
+            qk: qk, S: n, past: basePosition, config: config, kNorm: indexer.kNorm,
+            keys: &state.indexerKeys[li, default: []],
+            blocks: &state.indexerBlockKeys[li, default: []])
+        return qk
+    }
+
+    /// The chunk's attends, output projections and residual adds, ending on
+    /// a barrier. One batched causal attend: token t reads cache rows
+    /// [0, basePosition + t + 1), a kvLen the kernel derives from the token
+    /// grid, or with `picked` the rows `writePrefillPicks` listed for it.
+    /// Every row the youngest token can see must have landed.
+    private func encChunkAttentionFinish(
+        _ enc: MTLComputeCommandEncoder, attn: AttnGPU, layer li: Int,
+        basePosition: Int, tokens n: Int, picked: Bool
+    ) throws {
+        if picked {
+            let cfg = config
+            let fl = fastLayers[li] // fresh copy: ensureKVCapacity may have swapped buffers
+            try engine.encodeAttnDecodePicked(
+                enc, data: prefillScratchBuf!, kCache: fl.kCache!, vCache: fl.vCache!, picks: prefillPicksBuf!,
+                heads: cfg.numAttentionHeads, kvHeads: cfg.numKeyValueHeads, headDim: cfg.headDim,
+                qOff: reg.qprep, qoutOff: reg.qout, outOff: reg.att,
+                slotStride: reg.total, tokens: n)
+        } else {
+            try encChunkAttentionAttend(enc, layer: li, basePosition: basePosition, tokens: n)
+        }
+        barrier(enc)
+        try engine.encodeGemvBatch(
+            enc, attn.oProj, x: prefillScratchBuf!, y: prefillScratchBuf!,
+            slots: chunkGemvSlots(n, src: reg.att, dst: reg.r))
+        barrier(enc)
+        try encChunkResidualAdd(enc, tokens: n)
+        barrier(enc)
+    }
+
     /// Splits the prompt into chunks of at most `chunkCapacity` tokens and
-    /// prefills each chunk layer-major. Only the final chunk projects logits
-    /// (the S1a single-LM-head property).
+    /// prefills them layer-major, a sweep of `prefillSweepTokens` at a time.
+    /// Only the final chunk projects logits (the S1a single-LM-head property).
     func prefillLayerMajor(
         _ tokens: [Int], state: QwenCPUModel.DecodeState, chunkCapacity: Int,
         shouldCancel: () -> Bool = { false }
     ) throws -> [Float] {
+        let chunks = stride(from: 0, to: tokens.count, by: chunkCapacity).map {
+            Array(tokens[$0..<min($0 + chunkCapacity, tokens.count)])
+        }
+        let perSweep = prefillSweepTokens(chunk: chunkCapacity) / chunkCapacity
+        // Rows for the chunks after the first, the same ones for every sweep:
+        // what a command buffer used stays alive until the step returns.
+        // Shorter sweeps if memory is short.
+        var hidden = [prefillHiddenBuf!]
+        while hidden.count < min(perSweep, chunks.count), let rows = engine.device.makeBuffer(
+            length: chunkCapacity * config.residualWidth * 4,
+            options: [.storageModeShared, .hazardTrackingModeUntracked]) { hidden.append(rows) }
+        defer { prefillHiddenBuf = hidden[0] }
         var logits: [Float] = []
-        var start = 0
-        while start < tokens.count {
-            // Each chunk is its own group of command buffers; a cancelled
-            // prefill is abandoned here between chunks, before the next one.
-            try checkGenerationCancellation(shouldCancel)
-            let end = min(start + chunkCapacity, tokens.count)
-            logits = try prefillChunkLayerMajor(
-                Array(tokens[start..<end]), state: state,
-                projectLogits: end == tokens.count
-            )
-            start = end
+        var next = 0
+        while next < chunks.count {
+            let end = min(next + hidden.count, chunks.count)
+            logits = try prefillSweepLayerMajor(
+                Array(chunks[next..<end]), hidden: hidden, state: state,
+                projectLogits: end == chunks.count, shouldCancel: shouldCancel)
+            next = end
         }
         return logits
     }
 
-    /// One chunk, layer-major. The buffer sequence per chunk is exactly the
-    /// decode per-token shape (one buffer per layer, one tail), each buffer
-    /// now carrying every chunk token's work for that layer in per-token
-    /// slots. Within a layer, tokens are encoded in ascending order so the
-    /// conv history, recurrence state, and KV appends advance exactly as the
-    /// token-major path does.
-    private func prefillChunkLayerMajor(
-        _ chunk: [Int], state: QwenCPUModel.DecodeState, projectLogits: Bool
+    /// One sweep, layer-major: each layer runs over every chunk, in order,
+    /// before the next layer does. The buffer sequence per chunk is exactly
+    /// the decode per-token shape (one buffer per layer, and one tail for the
+    /// sweep), each buffer now carrying every chunk token's work for that
+    /// layer in per-token slots. Within a layer, tokens are encoded in
+    /// ascending order so the conv history, recurrence state, and KV appends
+    /// advance exactly as the token-major path does. The chunks take turns in
+    /// the scratch slots, so a chunk's experts, pending when its buffer ends,
+    /// are always encoded first in the next one; only the hidden rows, one
+    /// buffer per chunk in `hidden`, live from layer to layer. A chunk with a
+    /// query past Qwen4's indexer budget splits each attention layer's buffer
+    /// in two, as the token step does, to score the picked key blocks on the
+    /// CPU in between.
+    ///
+    /// Cancellation is checked before every chunk of every layer. A cancelled
+    /// or failed sweep leaves some layers ahead of others: like a token
+    /// abandoned halfway, its DecodeState must be discarded.
+    private func prefillSweepLayerMajor(
+        _ chunks: [[Int]], hidden: [MTLBuffer], state: QwenCPUModel.DecodeState,
+        projectLogits: Bool, shouldCancel: () -> Bool
     ) throws -> [Float] {
         let cfg = config
         let D = cfg.hiddenSize
-        let S = chunk.count
+        try checkGenerationCancellation(shouldCancel)
         if boundStateID != ObjectIdentifier(state) || state.position == 0 {
             boundStateID = ObjectIdentifier(state)
             if state.position == 0 { resetGPUState() }
         }
-        let basePosition = state.position
 
-        for (t, token) in chunk.enumerated() {
-            let h0 = try embeddingRow(token)
-            h0.withUnsafeBufferPointer {
-                prefillHiddenBuf!.contents().advanced(by: t * D * 4)
-                    .copyMemory(from: $0.baseAddress!, byteCount: D * 4)
+        for (c, chunk) in chunks.enumerated() {
+            for (t, token) in chunk.enumerated() {
+                let h0 = try embeddingRow(token)
+                // Every residual stream starts from the embedding (Qwen4 has 4).
+                for k in 0..<cfg.hcCount {
+                    h0.withUnsafeBufferPointer {
+                        hidden[c].contents().advanced(by: (t * cfg.residualWidth + k * D) * 4)
+                            .copyMemory(from: $0.baseAddress!, byteCount: D * 4)
+                    }
+                }
             }
         }
 
@@ -2418,11 +3023,22 @@ extension QwenMetalModel {
         // cache holds full top-k picks for in every layer.
         let keepTokens = expertCache.map {
             max(1, $0.slotCount / max(1, cfg.numHiddenLayers * cfg.numExpertsPerTok))
-        } ?? S
+        } ?? 0
 
-        for li in 0..<cfg.numHiddenLayers {
+        /// The current layer's picks for every token of the sweep so far.
+        var layerPicks: [[Int]] = []
+        for turn in 0..<cfg.numHiddenLayers * chunks.count {
+            let (li, c) = turn.quotientAndRemainder(dividingBy: chunks.count)
+            if turn > 0 { try checkGenerationCancellation(shouldCancel) }
+            if c == 0 { layerPicks = [] }
+            let chunk = chunks[c]
+            let S = chunk.count
+            // Every chunk but the last is as long as the first.
+            let basePosition = state.position + c * chunks[0].count
+            prefillHiddenBuf = hidden[c]
             let L = layers[li]
-            let fl = fastLayers[li]
+            let fl = fastLayers[li] // fresh copy: ensureKVCapacity may have swapped buffers
+            let pleRows = try fl.ple.map { try pleEmbeddingRows($0, tokens: chunk, layer: li, state: state) }
 
             if let delta = L.delta {
                 let (cb, enc) = beginStepCommandBuffer()
@@ -2431,6 +3047,7 @@ extension QwenMetalModel {
                     pending = nil
                 }
                 try phase(.delta) {
+                    if let ple = fl.ple, let rows = pleRows { try encPLE(enc, ple, rows: rows, slot: prefillSlot(0)) }
                     try encChunkDelta(enc, delta: delta, fl: fl, tokens: S)
                 }
                 try phase(.router) {
@@ -2448,19 +3065,24 @@ extension QwenMetalModel {
                 // semantics hold because position order, not encode order,
                 // indexes the cache.
                 let attn = L.attn!
+                // Sparse queries are the ones past a position, so the
+                // chunk's last token decides.
+                let sparse = attn.indexer != nil && sparseAttention(position: basePosition + S - 1)
                 try ensureKVCapacity(li, rows: basePosition + S)
-                let (cb, enc) = beginStepCommandBuffer()
+                var (cb, enc) = beginStepCommandBuffer()
                 if let p = pending {
                     try phase(.moe) { try encodeChunkMoE(enc, p) }
                     pending = nil
                 }
                 try phase(.attention) {
-                    // One batched input norm over every slot, then q/k/v each
-                    // as one token-batched dispatch.
-                    try encChunkNormCopy(enc, w: fl.inputNorm, dstOff: reg.x0, tokens: S)
+                    // One batched input norm over every slot, then q/k/v (and
+                    // Qwen4's indexer) each as one token-batched dispatch.
+                    if let ple = fl.ple, let rows = pleRows { try encPLE(enc, ple, rows: rows, slot: prefillSlot(0)) }
+                    try encChunkMixerInput(enc, fl: fl, tokens: S)
                     barrier(enc)
-                    for proj in [(attn.qProj, reg.qout), (attn.kProj, reg.knew),
-                                 (attn.vProj, reg.vnew)] {
+                    var projs = [(attn.qProj, reg.qout), (attn.kProj, reg.knew), (attn.vProj, reg.vnew)]
+                    if let idx = attn.indexer { projs.append((idx.qkProj, reg.idx)) }
+                    for proj in projs {
                         try engine.encodeGemvBatch(
                             enc, proj.0, x: prefillScratchBuf!, y: prefillScratchBuf!,
                             slots: chunkGemvSlots(S, src: reg.x0, dst: proj.1))
@@ -2468,26 +3090,35 @@ extension QwenMetalModel {
                     barrier(enc)
                     try encChunkAttentionPrep(
                         enc, layer: li, basePosition: basePosition, tokens: S)
-                    barrier(enc)
-                    // One batched causal attend: token t reads cache rows
-                    // [0, basePosition + t + 1), a kvLen the kernel derives
-                    // from the token grid; the barrier above guarantees
-                    // every row the youngest token can see has landed.
-                    try encChunkAttentionAttend(
-                        enc, layer: li, basePosition: basePosition, tokens: S)
-                    barrier(enc)
-                    try engine.encodeGemvBatch(
-                        enc, attn.oProj, x: prefillScratchBuf!, y: prefillScratchBuf!,
-                        slots: chunkGemvSlots(S, src: reg.att, dst: reg.r))
-                    barrier(enc)
-                    try encChunkResidualAdd(enc, tokens: S)
-                    barrier(enc)
+                    if !sparse {
+                        barrier(enc)
+                        try encChunkAttentionFinish(
+                            enc, attn: attn, layer: li, basePosition: basePosition, tokens: S, picked: false)
+                    }
+                }
+                if sparse, let indexer = attn.indexer {
+                    enc.endEncoding()
+                    commitAndWait(cb)
+                    let qk = appendIndexerKeys(indexer, layer: li, basePosition: basePosition, tokens: S, state: state)
+                    let picks = QwenCPUModel.indexerPicks(
+                        qk: qk, S: S, past: basePosition, config: cfg, qNorm: indexer.qNorm,
+                        blocks: state.indexerBlockKeys[li] ?? [])
+                    try writePrefillPicks(
+                        picks.enumerated().map { t, picked in picked ?? Array(0...basePosition + t) })
+                    (cb, enc) = beginStepCommandBuffer()
+                    try phase(.attention) {
+                        try encChunkAttentionFinish(
+                            enc, attn: attn, layer: li, basePosition: basePosition, tokens: S, picked: true)
+                    }
                 }
                 try phase(.router) {
                     try encChunkRouterProbe(enc, moeGate: L.moe.gate, fl: fl, tokens: S)
                 }
                 enc.endEncoding()
                 commitAndWait(cb)
+                if !sparse, let indexer = attn.indexer {
+                    _ = appendIndexerKeys(indexer, layer: li, basePosition: basePosition, tokens: S, state: state)
+                }
                 gapScope(\.gapKVMirrorSeconds) {
                     appendKVMirror(state, layer: li, position: basePosition, count: S)
                 }
@@ -2512,31 +3143,32 @@ extension QwenMetalModel {
             if let cache = expertCache {
                 let bufs = try fetchExperts(cache, layer: li, experts: union)
                 for (i, e) in union.enumerated() { buffers[e] = bufs[i] }
-                if projectLogits && prefillDemotesUnion {
-                    var keep = Set<Int>()
-                    for t in max(0, S - keepTokens)..<S { keep.formUnion(perToken[t].picks.map { $0.0 }) }
-                    cache.demote(layer: li, experts: union.filter { !keep.contains($0) })
+                layerPicks += perToken.map { $0.picks.map { $0.0 } }
+                if projectLogits && prefillDemotesUnion && c == chunks.count - 1 {
+                    let keep = Set(layerPicks.suffix(keepTokens).joined())
+                    cache.demote(layer: li, experts: Set(layerPicks.joined()).subtracting(keep).sorted())
                 }
             }
             pending = PendingChunkMoE(
-                layer: li, union: union, buffers: buffers, perToken: perToken)
+                layer: li, union: union, buffers: buffers, perToken: perToken, hidden: hidden[c])
         }
 
-        // Tail: flush the last layer's experts for the whole chunk; only the
+        // Tail: flush the last layer's experts for the last chunk; only the
         // prompt's final token also needs final norm + vocabulary projection.
         let (cb, enc) = beginStepCommandBuffer()
         if let p = pending { try phase(.moe) { try encodeChunkMoE(enc, p) } }
         if projectLogits {
             try phase(.lmHead) {
-                try encFinalLMHead(enc, slot: prefillSlot(S - 1))
+                try encFinalLMHead(enc, slot: prefillSlot(chunks.last!.count - 1))
             }
             activeStepCounters?.logitProjections += 1
         }
         enc.endEncoding()
         commitAndWait(cb)
 
-        state.position += S
-        activeStepCounters?.tokensProcessed += S
+        let processed = chunks.reduce(0) { $0 + $1.count }
+        state.position += processed
+        activeStepCounters?.tokensProcessed += processed
 
         guard projectLogits else { return [] }
         return readLogits()
@@ -2553,7 +3185,7 @@ extension QwenMetalModel {
     private func encChunkDelta(
         _ enc: MTLComputeCommandEncoder, delta: DeltaGPU, fl: FastLayer, tokens n: Int
     ) throws {
-        try encChunkNormCopy(enc, w: fl.inputNorm, dstOff: reg.x0, tokens: n)
+        try encChunkMixerInput(enc, fl: fl, tokens: n)
         barrier(enc)
         for proj in deltaInProjections(delta) {
             try engine.encodeGemvBatch(
@@ -2616,11 +3248,11 @@ extension QwenMetalModel {
         let invScale = 1 / Float(dk).squareRoot()
         try engine.encodeRMSNormRowsBatch(
             enc, data: prefillScratchBuf!, weight: nil, off: reg.conv,
-            rows: nk, dim: dk, scale: invScale * invScale, eps: 1e-6,
+            rows: nk, dim: dk, scale: invScale * invScale, eps: cfg.deltaQKNormEps,
             slotStride: reg.total, tokens: n)
         try engine.encodeRMSNormRowsBatch(
             enc, data: prefillScratchBuf!, weight: nil, off: reg.conv + cfg.keyDim,
-            rows: nk, dim: dk, scale: invScale, eps: 1e-6,
+            rows: nk, dim: dk, scale: invScale, eps: cfg.deltaQKNormEps,
             slotStride: reg.total, tokens: n)
         barrier(enc)
         try engine.encodeDeltaGather(
@@ -2641,7 +3273,8 @@ extension QwenMetalModel {
             eps: Float(cfg.rmsNormEps),
             yOff: prefillStage.y, yStride: valueDim,
             zOff: reg.z, zStride: reg.total,
-            outOff: reg.dn, outStride: reg.total, tokens: n)
+            outOff: reg.dn, outStride: reg.total, tokens: n,
+            sigmoidGate: cfg.deltaGateActivation == .sigmoid)
         barrier(enc)
     }
 
@@ -2650,7 +3283,11 @@ extension QwenMetalModel {
     private func encChunkRouterProbe(
         _ enc: MTLComputeCommandEncoder, moeGate: GPULinear, fl: FastLayer, tokens n: Int
     ) throws {
-        try encChunkNormCopy(enc, w: fl.postNorm, dstOff: reg.xmoe, tokens: n)
+        if let mix = fl.mlpMix {
+            try encHyperMix(enc, mix, downOff: reg.hcDownM, dstOff: reg.xmoe, slot: prefillSlot(0), tokens: n)
+        } else {
+            try encChunkNormCopy(enc, w: fl.postNorm!, dstOff: reg.xmoe, tokens: n)
+        }
         barrier(enc)
         try engine.encodeGemvBatch(
             enc, moeGate, x: prefillScratchBuf!, y: prefillScratchBuf!,
@@ -2664,6 +3301,10 @@ extension QwenMetalModel {
     /// fully in parallel, and each token's weighted accumulation uses the
     /// legacy pick order, keeping numerics identical to the token-major path.
     private func encodeChunkMoE(_ enc: MTLComputeCommandEncoder, _ pend: PendingChunkMoE) throws {
+        // The buffer being encoded may already belong to the next chunk.
+        let current = prefillHiddenBuf
+        prefillHiddenBuf = pend.hidden
+        defer { prefillHiddenBuf = current }
         let cfg = config
         let D = cfg.hiddenSize, inter = cfg.moeIntermediateSize
         let shInter = cfg.sharedExpertIntermediateSize
@@ -2785,10 +3426,14 @@ extension QwenMetalModel {
             var weights: [Float] = []
             weights.reserveCapacity(S * topK)
             for entry in pend.perToken { weights.append(contentsOf: entry.weights) }
-            try engine.encodeWeightedAccumBatch(
-                enc, h: prefillHiddenBuf!, hStride: D, data: prefillScratchBuf!,
-                count: D, k: topK, dBase: reg.dexp, shOff: reg.sh + 3 * shInter,
-                gateOff: reg.shg, stride: reg.total, weights: weights, tokens: S)
+            if config.isQwen4 {
+                try encWeightedAccumHC(enc, weights: weights, count: topK, slot: prefillSlot(0), tokens: S)
+            } else {
+                try engine.encodeWeightedAccumBatch(
+                    enc, h: prefillHiddenBuf!, hStride: D, data: prefillScratchBuf!,
+                    count: D, k: topK, dBase: reg.dexp, shOff: reg.sh + 3 * shInter,
+                    gateOff: reg.shg, stride: reg.total, weights: weights, tokens: S)
+            }
         } else {
             for (t, entry) in pend.perToken.enumerated() {
                 try encWeightedAccum(enc, weights: entry.weights, count: entry.picks.count,

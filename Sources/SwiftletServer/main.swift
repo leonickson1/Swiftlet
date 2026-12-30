@@ -22,8 +22,8 @@ struct ChatContent: Decodable {
     struct Part: Decodable { let type: String?; let text: String? }
 
     /// A content part this server cannot consume, carrying its `type` so the
-    /// 400 body can name it. Thrown from decoding; `handleChat` reports it as
-    /// a bad request with this description instead of "malformed request".
+    /// 400 body can name it. Thrown from decoding; `requestRefusal(for:)`
+    /// reports it with this description.
     struct UnsupportedContentPart: Swift.Error, CustomStringConvertible {
         let type: String
         var description: String {
@@ -32,6 +32,7 @@ struct ChatContent: Decodable {
     }
 
     let text: String
+    init() { text = "" }
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() {
@@ -74,9 +75,33 @@ struct StopSequences: Decodable {
 
 /// OpenAI-compatible Chat Completions request body.
 struct ChatRequest: Decodable {
-    struct Message: Decodable { let role: String; let content: ChatContent }
+    struct Message: Decodable {
+        let role: String
+        let content: ChatContent
+        let tool_calls: [ChatToolCall]?
+        let tool_call_id: String?
+
+        private enum CodingKeys: CodingKey { case role, content, tool_calls, tool_call_id }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            role = try c.decode(String.self, forKey: .role)
+            tool_calls = try c.decodeIfPresent([ChatToolCall].self, forKey: .tool_calls)
+            tool_call_id = try c.decodeIfPresent(String.self, forKey: .tool_call_id)
+            // Some clients omit content on a call instead of sending null.
+            if role == "assistant", tool_calls?.isEmpty == false, !c.contains(.content) {
+                content = ChatContent()
+            } else {
+                content = try c.decode(ChatContent.self, forKey: .content)
+            }
+        }
+    }
+    let tools: [ChatTool]?
+    let tool_choice: ToolChoice?
     let messages: [Message]
     let stream: Bool?
+    let n: Int?
+    let best_of: Int?
     let max_tokens: Int?
     let max_completion_tokens: Int?
     let temperature: Float?
@@ -90,26 +115,89 @@ struct ChatRequest: Decodable {
     // quantized checkpoint (issue #13), and JSON is the case they penalise: its
     // structural trigrams (`",\n  "`, `": "`) recur on every key, so
     // noRepeatNGram bans the opening quote of the second key outright, and
-    // minNew forces generation past a complete short object. Callers that want
+    // minNew can force generation past a complete short object unless the
+    // model is confident it is done. Callers that want
     // machine-readable output need to turn them down; callers that want prose
     // keep today's behaviour by not sending them.
     let presence_penalty: Float?
     let frequency_penalty: Float?
     let no_repeat_ngram: Int?
     let min_tokens: Int?
+    // Standard OpenAI field: seeds sampling so a request can be replayed.
+    // Decoded leniently so a non-integer value can be refused by its own
+    // name instead of failing the whole body as "malformed request".
+    let seed: SeedField?
+}
+
+/// `seed` as it arrived: the value when it is a JSON integer (null reads as
+/// absent), otherwise a description of what was sent, carried to the named
+/// refusal in `requestedSeed`. Codable would otherwise either drop the field
+/// silently or reject the body without naming the culprit.
+struct SeedField: Decodable {
+    let value: Int64?
+    let rejected: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            value = nil; rejected = nil
+        } else if let v = try? c.decode(Int64.self) {
+            value = v; rejected = nil
+        } else if let d = try? c.decode(Double.self) {
+            value = nil; rejected = "\(d)"
+        } else if let s = try? c.decode(String.self) {
+            value = nil; rejected = "\"\(s)\""
+        } else if let b = try? c.decode(Bool.self) {
+            value = nil; rejected = "\(b)"
+        } else {
+            value = nil; rejected = "a non-integer value"
+        }
+    }
 }
 
 let cliArgs = CommandLine.arguments
+if cliArgs.contains("--version") {
+    print("swiftlet-server \(SwiftletVersion.string)")
+    exit(0)
+}
 func flag(_ name: String) -> String? {
     guard let i = cliArgs.firstIndex(of: name), i + 1 < cliArgs.count else { return nil }
     return cliArgs[i + 1]
 }
-guard let modelPath = flag("--model") else {
-    print("usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]")
+/// Parses a numeric flag, or names the bad value on stderr and exits 2.
+func numericFlag<T: LosslessStringConvertible & Comparable>(
+    _ name: String, default defaultValue: T, in range: ClosedRange<T>
+) -> T {
+    do {
+        return try parseNumericFlag(CommandLine.arguments, name, default: defaultValue, in: range)
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+}
+let usage = """
+    usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]
+
+    exit codes: 2 usage; a model that fails to open exits by kind, one stderr line naming it:
+    \([StartupFailure.container(""), .config(""), .resource(""), .backend("")]
+        .map { "  \($0.exitCode) \($0.kindName)" }.joined(separator: "\n"))
+    """
+if cliArgs.contains("--help") || cliArgs.contains("-h") {
+    print(usage)
+    exit(0)
+}
+do {
+    try validateServerFlags(cliArgs.dropFirst())
+} catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8))
     exit(2)
 }
-let port = Int(flag("--port") ?? "8080") ?? 8080
-let cacheGB = Double(flag("--cache-gb") ?? "2") ?? 2
+guard let modelPath = flag("--model") else {
+    FileHandle.standardError.write(Data("\(usage)\n".utf8))
+    exit(2)
+}
+let port = numericFlag("--port", default: 8080, in: 1...65535)
+let cacheGB = numericFlag("--cache-gb", default: 2, in: cacheGBRange)
 let modelURL = URL(fileURLWithPath: modelPath)
 
 FileHandle.standardError.write(Data("loading model + tokenizer...\n".utf8))
@@ -117,7 +205,23 @@ FileHandle.standardError.write(Data("loading model + tokenizer...\n".utf8))
 // from the .qpack blobs, so a 35B/80B container serves in a few GB of RAM.
 // (The CPU model reader cannot serve containers: their experts are not in
 // model.safetensors.)
-let session = try await SwiftletSession(modelDir: modelURL, cacheBudgetGB: cacheGB)
+/// A model that cannot open is reported once, by kind, and the process exits
+/// with that kind's code (see `StartupFailure`). Before this every failure --
+/// a missing directory, a refused model_type, no Metal device, a cache budget
+/// too small for one layer -- surfaced as the same uncaught-error trap, and a
+/// supervisor could not tell which one it was restarting into.
+@Sendable func exitStartup(_ failure: StartupFailure) -> Never {
+    FileHandle.standardError.write(Data(
+        "swiftlet-server: startup failed (\(failure.kindName)): \(failure.reason)\n".utf8
+    ))
+    exit(failure.exitCode)
+}
+let session: SwiftletSession
+do {
+    session = try await SwiftletSession(modelDir: modelURL, cacheBudgetGB: cacheGB)
+} catch {
+    exitStartup(StartupFailure.classify(error))
+}
 // Numeric room check beside the event-level monitor below: the measured
 // available memory is logged once at startup, and a budget larger than the
 // room gets one named warning. The operator's explicit --cache-gb always wins.
@@ -145,8 +249,17 @@ let modelName: String = {
        let t = cfg["model_type"] as? String { return t }
     return "swiftlet"
 }()
+// OpenAI SDKs now send system prompts as the `developer` role. A chat template
+// whose source never names that role silently drops the message or renders a
+// role the model never saw; for those checkpoints developer messages are
+// folded to `system`. A template that does name `developer` gets the role
+// untouched.
+let foldDeveloperRole: Bool = !templateNamesDeveloperRole(
+    tokenizerConfig: (try? Data(contentsOf: modelURL.appendingPathComponent("tokenizer_config.json"))) ?? Data()
+)
 // One request at a time: the session mutates shared conversation state.
 let generationQueue = DispatchQueue(label: "swiftlet.generation")
+let serverShutdown = ServerShutdown()
 
 /// Owns every generation associated with one HTTP/1 connection. NIO invokes
 /// `channelInactive` as soon as a peer disconnects, even while its request is
@@ -160,15 +273,24 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
 
     private let lock = NSLock()
     private var jobs: [String: Job] = [:]
+    private let shutdown: ServerShutdown
 
+    init(shutdown: ServerShutdown = ServerShutdown()) {
+        self.shutdown = shutdown
+    }
+
+    /// Returns false, and owns nothing, when the server is shutting down.
+    @discardableResult
     func register(
         id: String,
         cancellation: GenerationCancellation,
         heartbeat: RepeatedTask? = nil
-    ) {
+    ) -> Bool {
+        guard shutdown.admit(cancellation) else { return false }
         lock.lock()
         jobs[id] = Job(cancellation: cancellation, heartbeat: heartbeat)
         lock.unlock()
+        return true
     }
 
     /// Attaches a heartbeat after the initial SSE head is submitted. If that
@@ -202,6 +324,7 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
         let job = jobs.removeValue(forKey: id)
         lock.unlock()
         job?.heartbeat?.cancel()
+        if let job { shutdown.finish(job.cancellation) }
     }
 
     /// Cancels and removes only the request whose write failed.
@@ -212,6 +335,7 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
         lock.unlock()
         job?.cancellation.cancel()
         job?.heartbeat?.cancel()
+        if let job { shutdown.finish(job.cancellation) }
         return job != nil
     }
 
@@ -223,6 +347,7 @@ final class ConnectionGenerationOwner: @unchecked Sendable {
         for job in pending {
             job.cancellation.cancel()
             job.heartbeat?.cancel()
+            shutdown.finish(job.cancellation)
         }
     }
 }
@@ -246,30 +371,115 @@ enum RequestLimits {
     static let defaultMaxNew = 512
 }
 
-/// A request refused at the server, before the model is touched, with the
-/// status to send and a message that names the field or header at fault.
+/// An error response: the status to send, a message that names the field or
+/// header at fault, and the OpenAI error object clients read it from.
 struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     let status: HTTPResponseStatus
     let description: String
+    var param: String? = nil
+    var code = "unsupported_value"
+
+    var payload: [String: Any] {
+        ["error": [
+            "message": description,
+            "type": status.code >= 500 ? "server_error" : "invalid_request_error",
+            "param": param ?? NSNull(),
+            "code": code,
+        ] as [String: Any]]
+    }
+}
+
+/// The refusal for an error thrown while reading a chat request. A body that
+/// does not decode is reported by the path and problem `JSONDecoder` found,
+/// for example `messages[1].role: missing`.
+@Sendable func requestRefusal(for error: Swift.Error) -> RequestRefusal {
+    if let refusal = error as? RequestRefusal { return refusal }
+    if let part = error as? ChatContent.UnsupportedContentPart {
+        return RequestRefusal(status: .badRequest, description: part.description, param: "messages")
+    }
+    var path: [CodingKey] = []
+    var problem = "malformed request"
+    switch error as? DecodingError {
+    case .keyNotFound(let key, let context):
+        path = context.codingPath + [key]
+        problem = "missing"
+    case .typeMismatch(_, let context), .valueNotFound(_, let context):
+        path = context.codingPath
+        problem = context.debugDescription
+    case .dataCorrupted(let context):
+        path = context.codingPath
+        problem = context.debugDescription
+        // Broken JSON has no path; the parser's own error says where it broke.
+        if let detail = (context.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] {
+            problem += " \(detail)"
+        }
+    default: break
+    }
+    let param = path.reduce("") { joined, key in
+        if let index = key.intValue { return "\(joined)[\(index)]" }
+        return joined.isEmpty ? key.stringValue : "\(joined).\(key.stringValue)"
+    }
+    return RequestRefusal(
+        status: .badRequest, description: param.isEmpty ? problem : "\(param): \(problem)",
+        param: param.isEmpty ? nil : param, code: "malformed_request")
+}
+
+/// The refusal for a generation that failed: 400 when the prompt does not fit
+/// the context window, 500 otherwise.
+@Sendable func generationRefusal(for error: Swift.Error) -> RequestRefusal {
+    let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+    switch error as? ContextWindowError {
+    case .capacityExceeded, .noGenerationCapacity:
+        return RequestRefusal(status: .badRequest, description: message, code: "context_length_exceeded")
+    case .some:
+        return RequestRefusal(status: .badRequest, description: message)
+    case nil:
+        return RequestRefusal(status: .internalServerError, description: message, code: "generation_failed")
+    }
 }
 
 /// The generation budget a chat request asks for. `max_tokens` wins over
 /// `max_completion_tokens` as before; zero or a negative value in either is
-/// refused by the field's name. Before this, `max_tokens: 0` ran the prompt
+/// refused by the field's name. `n` and `best_of` can only be 1: the server
+/// has one conversation and one sampler row, so other values are refused
+/// here too. Before this, `max_tokens: 0` ran the prompt
 /// through prefill and returned an empty completion with `finish_reason:
 /// "length"`, and a negative value reached `ContextWindow`, whose refusal
 /// named `requestedMaxNew` (an internal parameter) after the prompt had been
 /// rendered and, on a streaming request, after the 200 head was on the wire.
 @Sendable func requestedMaxNew(_ request: ChatRequest) throws -> Int {
+    for (field, value) in [("n", request.n), ("best_of", request.best_of)] {
+        if let value, value != 1 {
+            throw RequestRefusal(
+                status: .badRequest,
+                description: "\(field) must be 1, got \(value)", param: field)
+        }
+    }
     for (field, value) in [("max_tokens", request.max_tokens),
                            ("max_completion_tokens", request.max_completion_tokens)] {
         if let value, value <= 0 {
             throw RequestRefusal(
                 status: .badRequest,
-                description: "\(field) must be a positive integer, got \(value)")
+                description: "\(field) must be a positive integer, got \(value)", param: field)
         }
     }
     return request.max_tokens ?? request.max_completion_tokens ?? RequestLimits.defaultMaxNew
+}
+
+/// The sampler seed a request asks for: nil when absent or JSON null, the
+/// integer reinterpreted as the session's UInt64 seed otherwise. A value that
+/// is not a JSON integer is refused by the field's name — a seed the sampler
+/// cannot take would otherwise be dropped in silence, and the client would
+/// read an unreproducible stream as a reproducible one.
+@Sendable func requestedSeed(_ request: ChatRequest) throws -> UInt64? {
+    guard let field = request.seed else { return nil }
+    if let rejected = field.rejected {
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "seed must be an integer, got \(rejected)", param: "seed")
+    }
+    guard let value = field.value else { return nil }
+    return UInt64(bitPattern: value)
 }
 
 /// Decided from the request head alone, before any body byte is read: a
@@ -286,12 +496,13 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     guard let declared = Int(contentLength.trimmingCharacters(in: .whitespaces)), declared >= 0 else {
         return RequestRefusal(
             status: .badRequest,
-            description: "malformed Content-Length \"\(contentLength)\"")
+            description: "malformed Content-Length \"\(contentLength)\"", code: "malformed_request")
     }
     guard declared <= limit else {
         return RequestRefusal(
             status: .payloadTooLarge,
-            description: "Content-Length \(declared) exceeds this server's request body limit of \(limit) bytes")
+            description: "Content-Length \(declared) exceeds this server's request body limit of \(limit) bytes",
+            code: "payload_too_large")
     }
     return nil
 }
@@ -303,7 +514,70 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     guard accumulated + incoming > limit else { return nil }
     return RequestRefusal(
         status: .payloadTooLarge,
-        description: "request body exceeds this server's limit of \(limit) bytes")
+        description: "request body exceeds this server's limit of \(limit) bytes", code: "payload_too_large")
+}
+
+/// Cross-site guard, decided from the head alone. The loopback bind does not
+/// stop a browser: a web page anywhere may POST here cross-site — a text/plain
+/// body is a "simple" CORS request, so no preflight asks permission, and CORS
+/// only gates reading the reply, never running the request — and DNS rebinding
+/// serves an attacker's hostname from 127.0.0.1. An `Origin` naming a foreign
+/// page and a `Host` naming anything but this loopback server are each refused
+/// by name. The `Host` check also lets through the names a container uses to
+/// reach this Mac (Open WebUI in Docker, as INSTALL.md sets it up): a rebinding
+/// page cannot send them, since its `Host` is always the attacker's own name.
+/// Requests carrying neither header (curl, native SDKs) are untouched.
+@Sendable func crossSiteRefusal(origin: String?, host: String?) -> RequestRefusal? {
+    if let origin, !origin.isEmpty {
+        // A browser's Origin is scheme://host[:port]; sandboxed iframes and
+        // file: pages send the literal "null", which is a foreign page too.
+        guard let originHost = URL(string: origin)?.host, isLoopbackHostname(originHost) else {
+            return RequestRefusal(
+                status: .forbidden,
+                description: "Origin \"\(origin)\" is not this server's own page; "
+                    + "cross-site requests are refused",
+                code: "forbidden_origin")
+        }
+    }
+    if let host, !host.isEmpty {
+        let name = hostWithoutPort(host)
+        guard isLoopbackHostname(name) || isContainerHostAlias(name) else {
+            return RequestRefusal(
+                status: .forbidden,
+                description: "Host \"\(host)\" is not a loopback name; this server "
+                    + "answers only 127.0.0.1, localhost, ::1 and host.docker.internal",
+                code: "forbidden_host")
+        }
+    }
+    return nil
+}
+
+/// The names this loopback server answers to: localhost, IPv6 loopback with
+/// or without brackets, and any 127.0.0.0/8 dotted quad. Case-insensitive.
+@Sendable func isLoopbackHostname(_ name: String) -> Bool {
+    let n = name.lowercased()
+    if n == "localhost" || n == "::1" || n == "[::1]" { return true }
+    let parts = n.split(separator: ".", omittingEmptySubsequences: false)
+    return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
+}
+
+/// The names Docker Desktop and Podman give a container for the host machine.
+/// Accepted in `Host` only: no browser page is served from them.
+@Sendable func isContainerHostAlias(_ name: String) -> Bool {
+    let n = name.lowercased()
+    return n == "host.docker.internal" || n == "host.containers.internal"
+}
+
+/// The host part of a `Host` header value: strips one trailing `:port`,
+/// keeping bracketed IPv6 intact ("[::1]:8080" → "[::1]").
+@Sendable func hostWithoutPort(_ host: String) -> String {
+    if host.hasPrefix("[") {
+        guard let close = host.firstIndex(of: "]") else { return host }
+        return String(host[...close])
+    }
+    guard let colon = host.lastIndex(of: ":"),
+          !host[host.startIndex..<colon].contains(":") else { return host }
+    return String(host[host.startIndex..<colon])
 }
 
 /// `model` defaults to the served model's name. Tests pass it explicitly:
@@ -313,11 +587,27 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 @Sendable func completionPayload(
     id: String, text: String?, delta: String?, finish: String?,
     usage: (prompt: Int, completion: Int)? = nil,
+    calls: [ChatToolCall] = [], firstIndex: Int = 0,
     model: String = modelName
 ) -> [String: Any] {
     var choice: [String: Any] = ["index": 0]
-    if let text { choice["message"] = ["role": "assistant", "content": text] }
-    if let delta { choice["delta"] = ["content": delta] }
+    if let text {
+        var message: [String: Any] = ["role": "assistant", "content": text]
+        if !calls.isEmpty {
+            message["tool_calls"] = calls.map { $0.payload() }
+            if text.isEmpty { message["content"] = NSNull() }
+        }
+        choice["message"] = message
+    }
+    if let delta {
+        if calls.isEmpty {
+            choice["delta"] = ["content": delta]
+        } else {
+            choice["delta"] = ["tool_calls": calls.enumerated().map {
+                $0.element.payload(index: firstIndex + $0.offset)
+            }]
+        }
+    }
     if delta != nil {
         // OpenAI streaming choices carry the key on every chunk; it is null
         // until the terminal chunk supplies "stop" or "length".
@@ -348,12 +638,37 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 
 @Sendable func openAIFinishReason(_ reason: GenerationFinishReason?) -> String? {
     switch reason {
-    case .length: return "length"
+    // A cancelled answer only reaches a client when the server shuts down:
+    // it was cut short, as with `max_tokens`.
+    case .length, .cancelled: return "length"
     case .stop: return "stop"
-    // Cancellation normally coincides with an inactive channel and therefore
-    // writes no terminal chunk. If it is observed on an active channel, omit
-    // the field instead of inventing a non-standard OpenAI finish reason.
-    case .cancelled, nil: return nil
+    case nil: return nil
+    }
+}
+
+/// Whether a chat template's source names the `developer` role. HF
+/// `tokenizer_config.json` carries `chat_template` as one string or as a list
+/// of named templates; a mention in any of them counts. Unreadable or absent
+/// config reads as "does not name it" (the fold is the safe direction: the
+/// role's content survives as system instructions).
+@Sendable func templateNamesDeveloperRole(tokenizerConfig: Data) -> Bool {
+    guard let cfg = try? JSONSerialization.jsonObject(with: tokenizerConfig) as? [String: Any]
+    else { return false }
+    if let template = cfg["chat_template"] as? String { return template.contains("developer") }
+    if let list = cfg["chat_template"] as? [[String: Any]] {
+        return list.contains { ($0["template"] as? String)?.contains("developer") == true }
+    }
+    return false
+}
+
+/// The role/content pairs handed to the session. When the checkpoint's own
+/// template does not name the `developer` role, developer messages fold to
+/// `system` before rendering — and therefore also before the warm-conversation
+/// prefix comparison, so a folded turn still extends its own conversation.
+@Sendable func chatMessages(_ request: ChatRequest, foldDeveloperRole fold: Bool) -> [[String: String]] {
+    request.messages.map {
+        ["role": fold && $0.role == "developer" ? "system" : $0.role,
+         "content": $0.content.text]
     }
 }
 
@@ -367,7 +682,7 @@ final class HTTPHandler: ChannelInboundHandler {
     /// the rest of that request's parts are dropped, the refusal is on the
     /// wire and the connection closes behind it.
     private var refused = false
-    private let generationOwner = ConnectionGenerationOwner()
+    private let generationOwner = ConnectionGenerationOwner(shutdown: serverShutdown)
 
     func channelInactive(context: ChannelHandlerContext) {
         generationOwner.cancelAll()
@@ -386,7 +701,9 @@ final class HTTPHandler: ChannelInboundHandler {
             // it is read, including a pipelined request behind the refusal.
             guard !refused else { return }
             body = ByteBuffer()
-            if let refusal = requestBodyRefusal(contentLength: head.headers.first(name: "Content-Length")) {
+            if let refusal = requestBodyRefusal(contentLength: head.headers.first(name: "Content-Length"))
+                ?? crossSiteRefusal(origin: head.headers.first(name: "Origin"),
+                                    host: head.headers.first(name: "Host")) {
                 requestHead = nil
                 refuse(context, refusal)
                 return
@@ -414,8 +731,7 @@ final class HTTPHandler: ChannelInboundHandler {
     /// reading it to the end only to discard it is what the limit prevents.
     private func refuse(_ context: ChannelHandlerContext, _ refusal: RequestRefusal) {
         refused = true
-        respondJSON(context, status: refusal.status,
-                    data: jsonData(["error": refusal.description]), closeAfterFlush: true)
+        respondError(context, refusal, closeAfterFlush: true)
     }
 
     private func route(context: ChannelHandlerContext, head: HTTPRequestHead, body: ByteBuffer) {
@@ -428,7 +744,8 @@ final class HTTPHandler: ChannelInboundHandler {
         case (.POST, "/v1/chat/completions"):
             handleChat(context: context, body: body)
         default:
-            respondJSON(context, status: .notFound, data: jsonData(["error": "not found"]))
+            respondError(context, RequestRefusal(
+                status: .notFound, description: "not found", code: "not_found"))
         }
     }
 
@@ -436,29 +753,19 @@ final class HTTPHandler: ChannelInboundHandler {
         let bytes: [UInt8] = body.getBytes(at: 0, length: body.readableBytes) ?? []
         let data = Data(bytes)
         let request: ChatRequest
+        let prompt: SwiftletSession.ChatPrompt
+        let maxNew: Int
+        let seed: UInt64?
         do {
             request = try JSONDecoder().decode(ChatRequest.self, from: data)
-        } catch let part as ChatContent.UnsupportedContentPart {
-            // Named refusal: the body was well formed, the part is one this
-            // server does not serve.
-            respondJSON(context, status: .badRequest, data: jsonData(["error": part.description]))
-            return
-        } catch {
-            respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
-            return
-        }
-        let messages = request.messages.map { ["role": $0.role, "content": $0.content.text] }
-        let maxNew: Int
-        do {
+            prompt = try request.prompt(foldDeveloperRole: foldDeveloperRole)
             maxNew = try requestedMaxNew(request)
-        } catch let refusal as RequestRefusal {
+            seed = try requestedSeed(request)
+        } catch {
             // Decided here, before the prompt is rendered or queued behind
             // another generation, so a streaming request gets a real 400
             // rather than an error event after a 200 head.
-            respondJSON(context, status: refusal.status, data: jsonData(["error": refusal.description]))
-            return
-        } catch {
-            respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
+            respondError(context, requestRefusal(for: error))
             return
         }
         let streaming = request.stream ?? false
@@ -467,7 +774,12 @@ final class HTTPHandler: ChannelInboundHandler {
         let channel = context.channel
         let cancellation = GenerationCancellation()
         let owner = generationOwner
-        owner.register(id: id, cancellation: cancellation)
+        guard owner.register(id: id, cancellation: cancellation) else {
+            respondError(context, RequestRefusal(
+                status: .serviceUnavailable, description: "server is shutting down",
+                code: "shutting_down"), closeAfterFlush: true)
+            return
+        }
 
         /// Every chat write is observed. A failed outbound future cancels this
         /// request's token (never a neighboring connection/request), tears down
@@ -497,9 +809,14 @@ final class HTTPHandler: ChannelInboundHandler {
             if let p = request.top_p { o.topP = p }
             if let p = request.presence_penalty { o.presencePenalty = p }
             if let p = request.frequency_penalty { o.frequencyPenalty = p }
-            if let n = request.no_repeat_ngram { o.noRepeatNGram = max(0, n) }
-            if let m = request.min_tokens { o.minNew = max(0, m) }
+            if let n = request.requestedNGram { o.noRepeatNGram = max(0, n) }
+            if let m = request.min_tokens {
+                // A client's own minimum is a hard floor, with no early stop.
+                o.minNew = max(0, m)
+                o.earlyStopProbability = nil
+            }
             o.stopSequences = request.stop?.values ?? []
+            o.seed = seed
             return o
         }()
 
@@ -549,7 +866,9 @@ final class HTTPHandler: ChannelInboundHandler {
             // The channel may have disappeared while this request waited
             // behind another generation. Do not even construct a stream in
             // that case: prompt preparation and prefill must never start.
-            guard !cancellation.isCancelled else {
+            // Cancelled with the channel still open is a shutdown: streamChat
+            // ends at once and the client gets its (empty) final response.
+            guard channel.isActive else {
                 eventLoop.execute { owner.finish(id: id) }
                 return
             }
@@ -557,16 +876,28 @@ final class HTTPHandler: ChannelInboundHandler {
             Task {
                 defer { done.signal() }
                 do {
-                    var fullText = ""
-                    for try await delta in session.streamChat(
-                        messages: messages, maxNew: maxNew, options: options,
-                        cancellation: cancellation
-                    ) {
-                        fullText += delta
-                        if streaming {
-                            writeSSE(completionPayload(id: id, text: nil, delta: delta, finish: nil))
+                    var output = ToolCallStream(tools: request.activeTools)
+                    func send(_ parts: [ToolCallStream.Part]) {
+                        guard streaming else { return }
+                        for part in parts {
+                            switch part {
+                            case .text(let text):
+                                writeSSE(completionPayload(id: id, text: nil, delta: text, finish: nil))
+                            case .call(let call, let index):
+                                writeSSE(completionPayload(id: id, text: nil, delta: "", finish: nil,
+                                                           calls: [call], firstIndex: index))
+                            }
                         }
                     }
+                    for try await delta in session.streamChat(
+                        prompt: prompt, maxNew: maxNew, options: options,
+                        cancellation: cancellation
+                    ) {
+                        send(output.consume(delta))
+                    }
+                    send(output.finish())
+                    let fullText = output.text
+                    let calls = output.calls
                     let m = session.lastMetrics
                     FileHandle.standardError.write(Data(String(
                         format: "[%@] %d prompt + %d generated, ttft %.1fs, %.2f tok/s\n",
@@ -575,13 +906,14 @@ final class HTTPHandler: ChannelInboundHandler {
                     ).utf8))
 
                     eventLoop.execute {
-                        guard channel.isActive, m.finishReason != .cancelled else {
+                        guard channel.isActive else {
                             cancellation.cancel()
                             owner.failWrite(id: id)
                             return
                         }
                         owner.stopHeartbeat(id: id)
-                        let finishReason = openAIFinishReason(m.finishReason)
+                        let finishReason = calls.isEmpty || m.finishReason == .cancelled
+                            ? openAIFinishReason(m.finishReason) : "tool_calls"
                         if streaming {
                             // The finish chunk, [DONE], and the HTTP end must
                             // land in this order on the wire. Write them here
@@ -606,7 +938,7 @@ final class HTTPHandler: ChannelInboundHandler {
                         } else {
                             let data = jsonData(completionPayload(
                                 id: id, text: fullText, delta: nil, finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens)))
+                                usage: (m.promptTokens, m.generatedTokens), calls: calls))
                             var head = HTTPResponseHead(version: .http1_1, status: .ok)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))
@@ -623,9 +955,7 @@ final class HTTPHandler: ChannelInboundHandler {
                         }
                     }
                 } catch {
-                    let message = (error as? LocalizedError)?.errorDescription
-                        ?? String(describing: error)
-                    let badRequest = error is ContextWindowError
+                    let refusal = generationRefusal(for: error)
                     eventLoop.execute {
                         guard channel.isActive else {
                             cancellation.cancel()
@@ -638,7 +968,7 @@ final class HTTPHandler: ChannelInboundHandler {
                             // second head would be a protocol error. Report
                             // the failure as an SSE event and end the stream.
                             let payload = "data: " + (String(
-                                data: jsonData(["error": message]), encoding: .utf8
+                                data: jsonData(refusal.payload), encoding: .utf8
                             ) ?? "{}") + "\n\ndata: [DONE]\n\n"
                             var buf = channel.allocator.buffer(capacity: payload.utf8.count)
                             buf.writeString(payload)
@@ -650,10 +980,8 @@ final class HTTPHandler: ChannelInboundHandler {
                                 terminal: true
                             )
                         } else {
-                            let data = jsonData(["error": message])
-                            let status: HTTPResponseStatus = badRequest
-                                ? .badRequest : .internalServerError
-                            var head = HTTPResponseHead(version: .http1_1, status: status)
+                            let data = jsonData(refusal.payload)
+                            var head = HTTPResponseHead(version: .http1_1, status: refusal.status)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))
                             var buf = channel.allocator.buffer(capacity: data.count)
@@ -672,6 +1000,12 @@ final class HTTPHandler: ChannelInboundHandler {
             }
             done.wait()
         }
+    }
+
+    private func respondError(_ context: ChannelHandlerContext, _ refusal: RequestRefusal,
+                              closeAfterFlush: Bool = false) {
+        respondJSON(context, status: refusal.status, data: jsonData(refusal.payload),
+                    closeAfterFlush: closeAfterFlush)
     }
 
     private func respondJSON(_ context: ChannelHandlerContext, status: HTTPResponseStatus, data: Data,
@@ -704,6 +1038,29 @@ let bootstrap = ServerBootstrap(group: group)
         }
     }
 
-let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
+let channel: Channel
+do {
+    channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
+} catch {
+    // The model is loaded by now; a port that cannot be taken is the host's
+    // limit, not the model's, and is named as such.
+    exitStartup(.resource("cannot listen on 127.0.0.1:\(port): \(StartupFailure.describe(error))"))
+}
+// The first Ctrl-C or SIGTERM lets answers in flight end properly, the next
+// one exits at once.
+let signalQueue = DispatchQueue(label: "swiftlet.signals")
+let signalSources = [SIGINT, SIGTERM].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: signalQueue)
+    source.setEventHandler { @Sendable in
+        guard serverShutdown.begin() else { exit(1) }
+        FileHandle.standardError.write(Data("shutting down\n".utf8))
+        channel.close(promise: nil)
+    }
+    source.resume()
+    return source
+}
 print("swiftlet-server listening on http://127.0.0.1:\(port)/v1 (model: \(modelName))")
 try await channel.closeFuture.get()
+guard await serverShutdown.drain(seconds: 5) else { exit(1) }
+try await group.shutdownGracefully()

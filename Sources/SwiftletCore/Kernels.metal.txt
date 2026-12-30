@@ -762,6 +762,201 @@ GEMV_TILE(gemv_affine_fast_tile, 8, 2)
 GEMV_TILE(gemv_affine_fast8_tile, 4, 2)
 GEMV_TILE(gemv_affine_fast8_tile, 8, 2)
 
+// ===== Prefill blocks: the token-batched GEMV on 8x8 SIMD-group matrices. =====
+// One threadgroup of GEMM_SG simdgroups computes 64 output rows for up to 32
+// token slots. Inputs go by in steps of 32: the threadgroup stages the slots'
+// inputs (their rows lie anywhere in x) in threadgroup memory, every
+// simdgroup unpacks the weights of its own 16 outputs there, and multiplies
+// them as 8x8 blocks into accumulators it keeps in registers. A simdgroup
+// covers all of the tokens, so a short table (an expert's few tokens) skips
+// whole blocks of eight instead of computing padding. Unpacking weights into
+// threadgroup memory and accumulating 8x8 blocks follows mlx's affine_qmm_t
+// (MIT, Apple Inc.).
+//
+// The sums run in another order than the single-token kernels': the results
+// agree with theirs to float rounding, not bit for bit.
+//
+// simdgroup matrices need the Apple7 GPU family (A14/M1); iOS 17 still
+// serves A12 and A13. The engine defines SWIFTLET_SIMDGROUP_MM only where
+// the device supports them, so this section drops out of the source there
+// and the one runtime-compiled library keeps every other kernel.
+#if defined(SWIFTLET_SIMDGROUP_MM)
+#define GEMM_SG 4
+#define GEMM_OUT 16     // output rows per simdgroup
+#define GEMM_TOK 32     // token slots per threadgroup
+#define GEMM_STEP 32    // inputs per step
+#define GEMM_UNROLL _Pragma("clang loop unroll(full)")
+
+// Loaders: `lane` of a simdgroup writes its 16 of the weights for outputs
+// out0..out0 + 15 and inputs k..k + 31, zeros past the last output. They land
+// as [input][output], the way the product reads them.
+// What does not change from step to step is worked out once, in `start`.
+inline float scale_at(device const uchar *p, uint t) {
+    if (t == 2) return as_type<float>(uint(*(device const ushort *)p) << 16);
+    if (t == 1) return float(*(device const half *)p);
+    return as_type<float>(uint(((device const ushort *)p)[0]) | (uint(((device const ushort *)p)[1]) << 16));
+}
+
+template <uint BITS>
+struct GemmQuantized {
+    device const uchar *w, *scales, *biases;
+    constant GemvParams &p;
+    device const uint *src;
+    device const uchar *s0, *b0;
+    uint size;
+    bool live;
+    void start(uint out0, uint lane) thread {
+        const uint out = out0 + lane / 2;
+        live = out < p.outDim;
+        if (!live) return;
+        size = p.scalesType == 0 ? 4 : 2;
+        const ulong g0 = ulong(out) * (p.inDim / p.groupSize) * size;
+        s0 = scales + p.sOff + g0;
+        b0 = biases + p.bOff + g0;
+        src = (device const uint *)(w + p.wOff + ulong(out) * (p.inDim * BITS / 8)) + (lane % 2) * (BITS / 2);
+    }
+    void load(threadgroup float *d, uint k) const thread {
+        if (!live) { for (uint j = 0; j < 16; ++j) d[j * GEMM_OUT] = 0; return; }
+        const uint g = (k / p.groupSize) * size;
+        const float s = scale_at(s0 + g, p.scalesType);
+        const float b = scale_at(b0 + g, p.scalesType);
+        device const uint *q = src + k * BITS / 32;
+        const uint perWord = 32 / BITS;
+        GEMM_UNROLL for (uint i = 0; i < 16 / perWord; ++i) {
+            const uint word = q[i];
+            GEMM_UNROLL for (uint j = 0; j < perWord; ++j)
+                d[(i * perWord + j) * GEMM_OUT] = s * float((word >> (BITS * j)) & ((1u << BITS) - 1)) + b;
+        }
+    }
+};
+
+struct GemmPlain {
+    device const uchar *w;
+    constant GemvPlainParams &p;
+    device const uchar *src;
+    uint size;
+    bool live;
+    void start(uint out0, uint lane) thread {
+        const uint out = out0 + lane / 2;
+        live = out < p.outDim;
+        size = p.dtype == 0 ? 4 : 2;
+        src = w + p.wOff + (ulong(live ? out : 0) * p.inDim + (lane % 2) * 16) * size;
+    }
+    // Same dtype codes as the scales': 0 = f32, 1 = f16, 2 = bf16.
+    void load(threadgroup float *d, uint k) const thread {
+        GEMM_UNROLL for (uint j = 0; j < 16; ++j) d[j * GEMM_OUT] = live ? scale_at(src + (k + j) * size, p.dtype) : 0.0f;
+    }
+};
+
+// BLOCKS (of eight tokens) is a compile-time count: indexed by a run-time one,
+// the accumulators would live in memory instead of registers.
+
+template <uint BLOCKS, typename Weights>
+inline void gemm_block_tokens(
+    device const float *x, Weights weights, device float *y, uint inDim, uint outDim,
+    constant uint2 *offs, uint slots, uint2 tg, uint sg, uint lane,
+    threadgroup float *tx, threadgroup float *tw)
+{
+    const uint firstOut = tg.x * GEMM_SG * GEMM_OUT;
+    const uint tok0 = tg.y * GEMM_TOK;
+    const uint toks = min(uint(GEMM_TOK), slots - tok0);
+    const uint thread_ = sg * 32 + lane;
+    // This lane stages 8 inputs of one token a step.
+    const uint tok = thread_ / 4, col = (thread_ % 4) * 8;
+    const bool live = tok < toks;
+    device const float *xr = x + (live ? offs[tok0 + tok].x : 0) + col;
+    threadgroup float *txr = tx + tok * GEMM_STEP + col;
+    threadgroup float *mine = tw + sg * GEMM_OUT * GEMM_STEP;
+    threadgroup float *twr = mine + (lane / 2) + (lane % 2) * 16 * GEMM_OUT;
+    weights.start(firstOut + sg * GEMM_OUT, lane);
+
+    simdgroup_float8x8 acc[BLOCKS][GEMM_OUT / 8];
+    GEMM_UNROLL for (uint t = 0; t < BLOCKS; ++t)
+        GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o) acc[t][o] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (!live) for (uint j = 0; j < 8; ++j) txr[j] = 0;
+
+    for (uint k = 0; k < inDim; k += GEMM_STEP) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) for (uint j = 0; j < 8; ++j) txr[j] = xr[k + j];
+        weights.load(twr, k);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GEMM_UNROLL for (uint kk = 0; kk < GEMM_STEP; kk += 8) {
+            simdgroup_float8x8 b[GEMM_OUT / 8];
+            GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o)
+                simdgroup_load(b[o], mine + kk * GEMM_OUT + o * 8, GEMM_OUT);
+            GEMM_UNROLL for (uint t = 0; t < BLOCKS; ++t) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, tx + t * 8 * GEMM_STEP + kk, GEMM_STEP);
+                GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o)
+                    simdgroup_multiply_accumulate(acc[t][o], a, b[o], acc[t][o]);
+            }
+        }
+    }
+
+    // [token][output] through the weights' space, then to the slots' rows.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint width = GEMM_SG * GEMM_OUT;
+    GEMM_UNROLL for (uint t = 0; t < BLOCKS; ++t)
+        GEMM_UNROLL for (uint o = 0; o < GEMM_OUT / 8; ++o)
+            simdgroup_store(acc[t][o], tw + t * 8 * width + sg * GEMM_OUT + o * 8, width);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!live) return;
+    device float *yr = y + offs[tok0 + tok].y + firstOut;
+    for (uint o = col * 2; o < col * 2 + 16 && firstOut + o < outDim; ++o) yr[o] = tw[tok * width + o];
+}
+
+template <typename Weights>
+inline void gemm_block(
+    device const float *x, Weights weights, device float *y, uint inDim, uint outDim,
+    constant uint2 *offs, uint slots, uint2 tg, uint sg, uint lane,
+    threadgroup float *tx, threadgroup float *tw)
+{
+    switch ((min(uint(GEMM_TOK), slots - tg.y * GEMM_TOK) + 7) / 8) {
+        case 1: gemm_block_tokens<1>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+        case 2: gemm_block_tokens<2>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+        case 3: gemm_block_tokens<3>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+        default: gemm_block_tokens<4>(x, weights, y, inDim, outDim, offs, slots, tg, sg, lane, tx, tw); break;
+    }
+}
+
+#define GEMM_Q_KERNEL(NAME, LOADER) \
+kernel void NAME( \
+    device const float *x       [[buffer(0)]], \
+    device const uchar *w       [[buffer(1)]], \
+    device const uchar *scales  [[buffer(2)]], \
+    device const uchar *biases  [[buffer(3)]], \
+    device float       *y       [[buffer(4)]], \
+    constant GemvParams &p      [[buffer(5)]], \
+    constant uint2     *offs    [[buffer(6)]], \
+    constant uint      &slots   [[buffer(7)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint sg   [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup float tx[GEMM_TOK * GEMM_STEP]; \
+    threadgroup float tw[GEMM_SG * GEMM_OUT * GEMM_STEP]; \
+    gemm_block(x, LOADER{w, scales, biases, p, nullptr, nullptr, nullptr, 0, false}, y, p.inDim, p.outDim, offs, slots, tg, sg, lane, tx, tw); \
+}
+GEMM_Q_KERNEL(gemm_block_q4, GemmQuantized<4>)
+GEMM_Q_KERNEL(gemm_block_q8, GemmQuantized<8>)
+
+kernel void gemm_block_plain(
+    device const float *x        [[buffer(0)]],
+    device const uchar *w        [[buffer(1)]],
+    device float       *y        [[buffer(2)]],
+    constant GemvPlainParams &p  [[buffer(3)]],
+    constant uint2     *offs     [[buffer(4)]],
+    constant uint      &slots    [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tx[GEMM_TOK * GEMM_STEP];
+    threadgroup float tw[GEMM_SG * GEMM_OUT * GEMM_STEP];
+    gemm_block(x, GemmPlain{w, p, nullptr, 0, false}, y, p.inDim, p.outDim, offs, slots, tg, sg, lane, tx, tw);
+}
+#endif // SWIFTLET_SIMDGROUP_MM
+
 // ===== S2 full attention: q prep, KV append, gated causal GQA softmax. =====
 // Replaces the fast path's CPU attention core. RoPE trig uses precise::
 // variants so angles match the CPU's libm within float rounding.
@@ -870,9 +1065,20 @@ kernel void attn_kv_append(
 // headDim % 4 == 0 (cache rows are 16-byte aligned then; q is preloaded
 // into registers either way, so scratch offsets never need alignment); odd
 // head dims keep the lane-strided scalar loop. Per-lane accumulators and
-// the threadgroup tile cover headDim <= 256.
+// the threadgroup tile cover headDim <= 256. `rowAt` maps the j-th row
+// attended to its cache row: j itself, or a pick list's entry.
 #define ATTN_DECODE_SG 8
 
+struct EveryRow {
+    uint operator()(uint j) const { return j; }
+};
+
+struct ListedRow {
+    device const uint *rows;
+    uint operator()(uint j) const { return rows[j]; }
+};
+
+template <typename RowAt>
 inline void attn_decode_head(
     device float *data,
     device const float *kCache,
@@ -880,7 +1086,8 @@ inline void attn_decode_head(
     uint kvHeads, uint headDim, uint kvLen,
     uint qOff, uint gateOff, uint outOff, uint kvHead,
     uint sg, uint lane,
-    threadgroup float *tgM, threadgroup float *tgS, threadgroup float4 *tgAcc)
+    threadgroup float *tgM, threadgroup float *tgS, threadgroup float4 *tgAcc,
+    RowAt rowAt)
 {
     device const float *q = data + qOff;
     const float scale = metal::rsqrt(float(headDim));
@@ -903,7 +1110,7 @@ inline void attn_decode_head(
     }
 
     for (uint sj = sg; sj < kvLen; sj += ATTN_DECODE_SG) {
-        const ulong row = (ulong(sj) * kvHeads + kvHead) * headDim;
+        const ulong row = (ulong(rowAt(sj)) * kvHeads + kvHead) * headDim;
         float dot = 0;
         if (vec) {
             device const float4 *kr = (device const float4 *)(kCache + row);
@@ -1015,7 +1222,7 @@ kernel void attn_decode_gqa(
         p.qoutOff + head * 2 * p.headDim + p.headDim,
         p.outOff + head * p.headDim,
         head / (p.heads / p.kvHeads),
-        sg, lane, tgM, tgS, tgAcc);
+        sg, lane, tgM, tgS, tgAcc, EveryRow());
 }
 
 // ===== Small glue kernels so a token needs few command buffers. =====
@@ -1149,6 +1356,7 @@ kernel void delta_pre(
 }
 
 // Gated RMSNorm per v-head then * silu(z): out = rmsnorm(y)*w * silu(z).
+// Qwen4 gates with sigmoid(z) instead (sigmoidGate = 1).
 struct GatedNormParams {
     uint nv;
     uint dv;
@@ -1156,6 +1364,7 @@ struct GatedNormParams {
     uint yOff;
     uint zOff;
     uint outOff;
+    uint sigmoidGate;
 };
 
 kernel void gated_norm_mul(
@@ -1176,7 +1385,8 @@ kernel void gated_norm_mul(
     float inv = metal::rsqrt(ss / float(p.dv) + p.eps);
     for (uint i = lane; i < p.dv; i += 32) {
         float zv = zr[i];
-        outr[i] = yr[i] * inv * wgt[i] * (zv / (1.0f + metal::exp(-zv)));
+        float act = p.sigmoidGate ? 1.0f / (1.0f + metal::exp(-zv)) : zv / (1.0f + metal::exp(-zv));
+        outr[i] = yr[i] * inv * wgt[i] * act;
     }
 }
 
@@ -1452,7 +1662,36 @@ kernel void attn_decode_gqa_batch(
         p.qoutOff + b + head * 2 * p.headDim + p.headDim,
         p.outOff + b + head * p.headDim,
         head / (p.heads / p.kvHeads),
-        sg, lane, tgM, tgS, tgAcc);
+        sg, lane, tgM, tgS, tgAcc, EveryRow());
+}
+
+// attn_decode_gqa_batch with each token attending over its own listed cache
+// rows (Qwen4 past the indexer's budget): picks[t]..picks[t + 1] bound token
+// t's entries in the same buffer. p.position is unused.
+kernel void attn_decode_gqa_picked(
+    device float       *data   [[buffer(0)]],
+    device const float *kCache [[buffer(1)]],
+    device const float *vCache [[buffer(2)]],
+    constant AttnDecodeBatchParams &p [[buffer(3)]],
+    device const uint  *picks  [[buffer(4)]],
+    uint3 tpg [[thread_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgM[ATTN_DECODE_SG];
+    threadgroup float tgS[ATTN_DECODE_SG];
+    threadgroup float4 tgAcc[ATTN_DECODE_SG * 64];
+    const uint head = tpg.y;
+    if (head >= p.heads) return;
+    const uint b = tpg.z * p.stride;
+    const uint first = picks[tpg.z];
+    attn_decode_head(
+        data, kCache, vCache, p.kvHeads, p.headDim, picks[tpg.z + 1] - first,
+        p.qOff + b + head * p.headDim,
+        p.qoutOff + b + head * 2 * p.headDim + p.headDim,
+        p.outOff + b + head * p.headDim,
+        head / (p.heads / p.kvHeads),
+        sg, lane, tgM, tgS, tgAcc, ListedRow{picks + first});
 }
 
 // delta_pre over n token slots: slot t adds t*stride to every offset;
@@ -1528,6 +1767,7 @@ struct GatedNormBatchParams {
     uint yStride;
     uint zStride;
     uint outStride;
+    uint sigmoidGate;
 };
 
 kernel void gated_norm_mul_batch(
@@ -1549,7 +1789,8 @@ kernel void gated_norm_mul_batch(
     float inv = metal::rsqrt(ss / float(p.dv) + p.eps);
     for (uint i = lane; i < p.dv; i += 32) {
         float zv = zr[i];
-        outr[i] = yr[i] * inv * wgt[i] * (zv / (1.0f + metal::exp(-zv)));
+        float act = p.sigmoidGate ? 1.0f / (1.0f + metal::exp(-zv)) : zv / (1.0f + metal::exp(-zv));
+        outr[i] = yr[i] * inv * wgt[i] * act;
     }
 }
 
@@ -1677,5 +1918,256 @@ kernel void deinterleave_qkvz_batch(
         const uint baSrc = p.baOff + b + hk * 2 * p.rep;
         data[p.bOff + b + hk * p.rep + ri] = data[baSrc + ri];
         data[p.aOff + b + hk * p.rep + ri] = data[baSrc + p.rep + ri];
+    }
+}
+
+// ===== Qwen4: residual streams and the n-gram embedding. =====
+// The hidden row holds `streams` residual streams of D floats each. Every
+// kernel here takes a token grid dimension so the chunked prefill and decode
+// (one token) share it: token t's scratch rows sit t*stride floats after
+// token 0's, and its hidden row t*hStride floats after.
+
+// Each stream RMS-normed on its own, then times the streams*D weight:
+// dst[dstOff + t*dstStride + k*D + i] = rmsnorm(src row t, stream k)[i] * w[k*D + i].
+// One simdgroup per (token, stream) row; src may be dst (each lane rewrites
+// what it read).
+struct StreamNormParams {
+    uint streams;
+    uint dim;
+    float eps;
+    uint dstOff;
+    uint dstStride;
+    uint srcStride;
+};
+
+kernel void stream_norm(
+    device const float *src [[buffer(0)]],
+    device float       *dst [[buffer(1)]],
+    device const float *wgt [[buffer(2)]],
+    constant StreamNormParams &p [[buffer(3)]],
+    uint2 tpg [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint k = tpg.y % p.streams;
+    const uint t = tpg.y / p.streams;
+    device const float *r = src + t * p.srcStride + k * p.dim;
+    device float *o = dst + p.dstOff + t * p.dstStride + k * p.dim;
+    device const float *w = wgt + k * p.dim;
+    float ss = 0;
+    for (uint i = lane; i < p.dim; i += 32) ss += r[i] * r[i];
+    ss = simd_sum(ss);
+    float inv = metal::rsqrt(ss / float(p.dim) + p.eps);
+    for (uint i = lane; i < p.dim; i += 32) o[i] = r[i] * inv * w[i];
+}
+
+// Gated residual low-rank gate: g[r] = silu(down[r] / streams).
+struct HCGateParams {
+    uint R;
+    uint streams;
+    uint downOff;
+    uint dstOff;
+    uint stride;
+};
+
+kernel void hc_gate(
+    device float *data [[buffer(0)]],
+    constant HCGateParams &p [[buffer(1)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint r = tpg.x;
+    if (r >= p.R) return;
+    const uint b = tpg.y * p.stride;
+    float v = data[p.downOff + b + r] / float(p.streams);
+    data[p.dstOff + b + r] = v / (1.0f + metal::exp(-v));
+}
+
+// The sublayer input: the mean over streams of sigmoid(up) * normed.
+struct HCCombineParams {
+    uint D;
+    uint streams;
+    uint upOff;
+    uint normedOff;
+    uint dstOff;
+    uint stride;
+};
+
+kernel void hc_combine(
+    device float *data [[buffer(0)]],
+    constant HCCombineParams &p [[buffer(1)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint i = tpg.x;
+    if (i >= p.D) return;
+    const uint b = tpg.y * p.stride;
+    float acc = 0;
+    for (uint k = 0; k < p.streams; ++k) {
+        float u = data[p.upOff + b + k * p.D + i];
+        acc += (1.0f / (1.0f + metal::exp(-u))) * data[p.normedOff + b + k * p.D + i];
+    }
+    data[p.dstOff + b + i] = acc / float(p.streams);
+}
+
+// h[k*D + i] += 2 * sigmoid(data[injOff + k] / streams) * data[xOff + i]:
+// a sublayer's output added to every stream by its inject weight.
+struct HCInjectParams {
+    uint D;
+    uint streams;
+    uint injOff;
+    uint xOff;
+    uint stride;
+    uint hStride;
+};
+
+kernel void hc_inject(
+    device float       *h    [[buffer(0)]],
+    device const float *data [[buffer(1)]],
+    constant HCInjectParams &p [[buffer(2)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint i = tpg.x;
+    if (i >= p.D) return;
+    const uint b = tpg.y * p.stride;
+    device float *hr = h + tpg.y * p.hStride;
+    float x = data[p.xOff + b + i];
+    for (uint k = 0; k < p.streams; ++k) {
+        float w = 2.0f / (1.0f + metal::exp(-data[p.injOff + b + k] / float(p.streams)));
+        hr[k * p.D + i] += w * x;
+    }
+}
+
+// weighted_accum's MoE combine, added to every stream by its inject weight;
+// token t's K weights at wk[t*K...].
+struct AccumHCParams {
+    uint D;
+    uint K;
+    uint dBase;
+    uint shOff;
+    uint gateOff;
+    uint streams;
+    uint injOff;
+    uint stride;
+    uint hStride;
+};
+
+kernel void weighted_accum_hc(
+    device float       *h    [[buffer(0)]],
+    device const float *data [[buffer(1)]],
+    constant AccumHCParams &p [[buffer(2)]],
+    constant float     *wk   [[buffer(3)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint i = tpg.x;
+    if (i >= p.D) return;
+    const uint t = tpg.y;
+    const uint b = t * p.stride;
+    float acc = 0;
+    for (uint k = 0; k < p.K; ++k) {
+        acc += wk[t * p.K + k] * data[p.dBase + b + k * p.D + i];
+    }
+    float gl = data[p.gateOff + b];
+    acc += (1.0f / (1.0f + metal::exp(-gl))) * data[p.shOff + b + i];
+    device float *hr = h + t * p.hStride;
+    for (uint k = 0; k < p.streams; ++k) {
+        float w = 2.0f / (1.0f + metal::exp(-data[p.injOff + b + k] / float(p.streams)));
+        hr[k * p.D + i] += w * acc;
+    }
+}
+
+// PLE gate, one simdgroup per (token, stream k): score = key_k . query_k /
+// sqrt(D), g = sigmoid(sign(score) * sqrt(max(|score|, 1e-6))), and the
+// stream's gated row is g * value.
+struct PLEGateParams {
+    uint D;
+    uint streams;
+    uint keyOff;
+    uint queryOff;
+    uint valueOff;
+    uint dstOff;
+    uint stride;
+};
+
+kernel void ple_gate(
+    device float *data [[buffer(0)]],
+    constant PLEGateParams &p [[buffer(1)]],
+    uint2 tpg [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint k = tpg.y % p.streams;
+    const uint b = (tpg.y / p.streams) * p.stride;
+    float dot = 0;
+    for (uint i = lane; i < p.D; i += 32) {
+        dot += data[p.keyOff + b + k * p.D + i] * data[p.queryOff + b + k * p.D + i];
+    }
+    dot = simd_sum(dot) / metal::sqrt(float(p.D));
+    float sgn = dot > 0 ? 1.0f : (dot < 0 ? -1.0f : 0.0f);
+    float g = 1.0f / (1.0f + metal::exp(-(metal::sqrt(metal::max(metal::abs(dot), 1e-6f)) * sgn)));
+    for (uint i = lane; i < p.D; i += 32) {
+        data[p.dstOff + b + k * p.D + i] = g * data[p.valueOff + b + i];
+    }
+}
+
+// PLE dilated depthwise conv over T tokens in order, then h += gated +
+// silu(conv) for each. hist holds the last (K-1)*dil normed rows [row][C]
+// (at most 16); the taps of a token are the rows dil apart ending at it.
+// One thread per channel, the history carried in registers across tokens.
+struct PLEConvParams {
+    uint C;
+    uint K;
+    uint dil;
+    uint normedOff;
+    uint gatedOff;
+    uint stride;
+    uint hStride;
+    uint T;
+};
+
+kernel void ple_conv_scan(
+    device float       *h    [[buffer(0)]],
+    device const float *data [[buffer(1)]],
+    device float       *hist [[buffer(2)]],
+    device const float *wgt  [[buffer(3)]],   // (C, K)
+    constant PLEConvParams &p [[buffer(4)]],
+    uint c [[thread_position_in_grid]])
+{
+    if (c >= p.C) return;
+    const uint rows = (p.K - 1) * p.dil;
+    float past[16];
+    for (uint r = 0; r < rows; ++r) past[r] = hist[r * p.C + c];
+    for (uint t = 0; t < p.T; ++t) {
+        const uint b = t * p.stride;
+        float xNew = data[p.normedOff + b + c];
+        float acc = 0;
+        for (uint j = 0; j + 1 < p.K; ++j) acc += wgt[c * p.K + j] * past[j * p.dil];
+        acc += wgt[c * p.K + p.K - 1] * xNew;
+        for (uint r = 0; r + 1 < rows; ++r) past[r] = past[r + 1];
+        past[rows - 1] = xNew;
+        h[t * p.hStride + c] += data[p.gatedOff + b + c] + acc / (1.0f + metal::exp(-acc));
+    }
+    for (uint r = 0; r < rows; ++r) hist[r * p.C + c] = past[r];
+}
+
+// Sparse attention gather: K/V cache rows idx[0..n) copied to the front of
+// kDst/vDst, so the dense decode kernel attends over just those rows.
+struct KVGatherParams {
+    uint n;
+    uint rowFloats;
+};
+
+kernel void kv_gather(
+    device const float *kSrc [[buffer(0)]],
+    device const float *vSrc [[buffer(1)]],
+    device float       *kDst [[buffer(2)]],
+    device float       *vDst [[buffer(3)]],
+    device const uint  *idx  [[buffer(4)]],
+    constant KVGatherParams &p [[buffer(5)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    const uint row = tpg.y;
+    if (row >= p.n) return;
+    const ulong src = ulong(idx[row]) * p.rowFloats;
+    const ulong dst = ulong(row) * p.rowFloats;
+    for (uint i = tpg.x; i < p.rowFloats; i += 32) {
+        kDst[dst + i] = kSrc[src + i];
+        vDst[dst + i] = vSrc[src + i];
     }
 }
