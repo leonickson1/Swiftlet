@@ -22,8 +22,8 @@ struct ChatContent: Decodable {
     struct Part: Decodable { let type: String?; let text: String? }
 
     /// A content part this server cannot consume, carrying its `type` so the
-    /// 400 body can name it. Thrown from decoding; `handleChat` reports it as
-    /// a bad request with this description instead of "malformed request".
+    /// 400 body can name it. Thrown from decoding; `requestRefusal(for:)`
+    /// reports it with this description.
     struct UnsupportedContentPart: Swift.Error, CustomStringConvertible {
         let type: String
         var description: String {
@@ -312,21 +312,70 @@ enum RequestLimits {
     static let defaultMaxNew = 512
 }
 
-/// A request refused at the server, before the model is touched, with the
-/// status to send and a message that names the field or header at fault.
+/// An error response: the status to send, a message that names the field or
+/// header at fault, and the OpenAI error object clients read it from.
 struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     let status: HTTPResponseStatus
     let description: String
     var param: String? = nil
+    var code = "unsupported_value"
 
     var payload: [String: Any] {
-        guard let param else { return ["error": description] }
-        return ["error": [
+        ["error": [
             "message": description,
-            "type": "invalid_request_error",
-            "param": param,
-            "code": "unsupported_value",
-        ]]
+            "type": status.code >= 500 ? "server_error" : "invalid_request_error",
+            "param": param ?? NSNull(),
+            "code": code,
+        ] as [String: Any]]
+    }
+}
+
+/// The refusal for an error thrown while reading a chat request. A body that
+/// does not decode is reported by the path and problem `JSONDecoder` found,
+/// for example `messages[1].role: missing`.
+@Sendable func requestRefusal(for error: Swift.Error) -> RequestRefusal {
+    if let refusal = error as? RequestRefusal { return refusal }
+    if let part = error as? ChatContent.UnsupportedContentPart {
+        return RequestRefusal(status: .badRequest, description: part.description, param: "messages")
+    }
+    var path: [CodingKey] = []
+    var problem = "malformed request"
+    switch error as? DecodingError {
+    case .keyNotFound(let key, let context):
+        path = context.codingPath + [key]
+        problem = "missing"
+    case .typeMismatch(_, let context), .valueNotFound(_, let context):
+        path = context.codingPath
+        problem = context.debugDescription
+    case .dataCorrupted(let context):
+        path = context.codingPath
+        problem = context.debugDescription
+        // Broken JSON has no path; the parser's own error says where it broke.
+        if let detail = (context.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] {
+            problem += " \(detail)"
+        }
+    default: break
+    }
+    let param = path.reduce("") { joined, key in
+        if let index = key.intValue { return "\(joined)[\(index)]" }
+        return joined.isEmpty ? key.stringValue : "\(joined).\(key.stringValue)"
+    }
+    return RequestRefusal(
+        status: .badRequest, description: param.isEmpty ? problem : "\(param): \(problem)",
+        param: param.isEmpty ? nil : param, code: "malformed_request")
+}
+
+/// The refusal for a generation that failed: 400 when the prompt does not fit
+/// the context window, 500 otherwise.
+@Sendable func generationRefusal(for error: Swift.Error) -> RequestRefusal {
+    let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+    switch error as? ContextWindowError {
+    case .capacityExceeded, .noGenerationCapacity:
+        return RequestRefusal(status: .badRequest, description: message, code: "context_length_exceeded")
+    case .some:
+        return RequestRefusal(status: .badRequest, description: message)
+    case nil:
+        return RequestRefusal(status: .internalServerError, description: message, code: "generation_failed")
     }
 }
 
@@ -352,7 +401,7 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
         if let value, value <= 0 {
             throw RequestRefusal(
                 status: .badRequest,
-                description: "\(field) must be a positive integer, got \(value)")
+                description: "\(field) must be a positive integer, got \(value)", param: field)
         }
     }
     return request.max_tokens ?? request.max_completion_tokens ?? RequestLimits.defaultMaxNew
@@ -368,7 +417,7 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     if let rejected = field.rejected {
         throw RequestRefusal(
             status: .badRequest,
-            description: "seed must be an integer, got \(rejected)")
+            description: "seed must be an integer, got \(rejected)", param: "seed")
     }
     guard let value = field.value else { return nil }
     return UInt64(bitPattern: value)
@@ -388,12 +437,13 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     guard let declared = Int(contentLength.trimmingCharacters(in: .whitespaces)), declared >= 0 else {
         return RequestRefusal(
             status: .badRequest,
-            description: "malformed Content-Length \"\(contentLength)\"")
+            description: "malformed Content-Length \"\(contentLength)\"", code: "malformed_request")
     }
     guard declared <= limit else {
         return RequestRefusal(
             status: .payloadTooLarge,
-            description: "Content-Length \(declared) exceeds this server's request body limit of \(limit) bytes")
+            description: "Content-Length \(declared) exceeds this server's request body limit of \(limit) bytes",
+            code: "payload_too_large")
     }
     return nil
 }
@@ -405,7 +455,7 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     guard accumulated + incoming > limit else { return nil }
     return RequestRefusal(
         status: .payloadTooLarge,
-        description: "request body exceeds this server's limit of \(limit) bytes")
+        description: "request body exceeds this server's limit of \(limit) bytes", code: "payload_too_large")
 }
 
 /// Cross-site guard, decided from the head alone. The loopback bind does not
@@ -426,7 +476,8 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
             return RequestRefusal(
                 status: .forbidden,
                 description: "Origin \"\(origin)\" is not this server's own page; "
-                    + "cross-site requests are refused")
+                    + "cross-site requests are refused",
+                code: "forbidden_origin")
         }
     }
     if let host, !host.isEmpty {
@@ -435,7 +486,8 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
             return RequestRefusal(
                 status: .forbidden,
                 description: "Host \"\(host)\" is not a loopback name; this server "
-                    + "answers only 127.0.0.1, localhost, ::1 and host.docker.internal")
+                    + "answers only 127.0.0.1, localhost, ::1 and host.docker.internal",
+                code: "forbidden_host")
         }
     }
     return nil
@@ -604,8 +656,7 @@ final class HTTPHandler: ChannelInboundHandler {
     /// reading it to the end only to discard it is what the limit prevents.
     private func refuse(_ context: ChannelHandlerContext, _ refusal: RequestRefusal) {
         refused = true
-        respondJSON(context, status: refusal.status,
-                    data: jsonData(["error": refusal.description]), closeAfterFlush: true)
+        respondError(context, refusal, closeAfterFlush: true)
     }
 
     private func route(context: ChannelHandlerContext, head: HTTPRequestHead, body: ByteBuffer) {
@@ -618,7 +669,8 @@ final class HTTPHandler: ChannelInboundHandler {
         case (.POST, "/v1/chat/completions"):
             handleChat(context: context, body: body)
         default:
-            respondJSON(context, status: .notFound, data: jsonData(["error": "not found"]))
+            respondError(context, RequestRefusal(
+                status: .notFound, description: "not found", code: "not_found"))
         }
     }
 
@@ -626,43 +678,20 @@ final class HTTPHandler: ChannelInboundHandler {
         let bytes: [UInt8] = body.getBytes(at: 0, length: body.readableBytes) ?? []
         let data = Data(bytes)
         let request: ChatRequest
+        let maxNew: Int
+        let seed: UInt64?
         do {
             request = try JSONDecoder().decode(ChatRequest.self, from: data)
-        } catch let part as ChatContent.UnsupportedContentPart {
-            // Named refusal: the body was well formed, the part is one this
-            // server does not serve.
-            respondJSON(context, status: .badRequest, data: jsonData(["error": part.description]))
-            return
-        } catch {
-            respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
-            return
-        }
-        let messages = chatMessages(request, foldDeveloperRole: foldDeveloperRole)
-        let maxNew: Int
-        do {
             maxNew = try requestedMaxNew(request)
-        } catch let refusal as RequestRefusal {
+            seed = try requestedSeed(request)
+        } catch {
             // Decided here, before the prompt is rendered or queued behind
             // another generation, so a streaming request gets a real 400
             // rather than an error event after a 200 head.
-            respondJSON(context, status: refusal.status, data: jsonData(refusal.payload))
-            return
-        } catch {
-            respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
+            respondError(context, requestRefusal(for: error))
             return
         }
-        let seed: UInt64?
-        do {
-            seed = try requestedSeed(request)
-        } catch let refusal as RequestRefusal {
-            // Same stage as the budget refusal: before the prompt is rendered
-            // or queued, so a streaming request gets a real 400.
-            respondJSON(context, status: refusal.status, data: jsonData(["error": refusal.description]))
-            return
-        } catch {
-            respondJSON(context, status: .badRequest, data: jsonData(["error": "malformed request"]))
-            return
-        }
+        let messages = chatMessages(request, foldDeveloperRole: foldDeveloperRole)
         let streaming = request.stream ?? false
         let id = "chatcmpl-\(UUID().uuidString.prefix(8))"
         let eventLoop = context.eventLoop
@@ -670,8 +699,9 @@ final class HTTPHandler: ChannelInboundHandler {
         let cancellation = GenerationCancellation()
         let owner = generationOwner
         guard owner.register(id: id, cancellation: cancellation) else {
-            respondJSON(context, status: .serviceUnavailable,
-                        data: jsonData(["error": "server is shutting down"]), closeAfterFlush: true)
+            respondError(context, RequestRefusal(
+                status: .serviceUnavailable, description: "server is shutting down",
+                code: "shutting_down"), closeAfterFlush: true)
             return
         }
 
@@ -832,9 +862,7 @@ final class HTTPHandler: ChannelInboundHandler {
                         }
                     }
                 } catch {
-                    let message = (error as? LocalizedError)?.errorDescription
-                        ?? String(describing: error)
-                    let badRequest = error is ContextWindowError
+                    let refusal = generationRefusal(for: error)
                     eventLoop.execute {
                         guard channel.isActive else {
                             cancellation.cancel()
@@ -847,7 +875,7 @@ final class HTTPHandler: ChannelInboundHandler {
                             // second head would be a protocol error. Report
                             // the failure as an SSE event and end the stream.
                             let payload = "data: " + (String(
-                                data: jsonData(["error": message]), encoding: .utf8
+                                data: jsonData(refusal.payload), encoding: .utf8
                             ) ?? "{}") + "\n\ndata: [DONE]\n\n"
                             var buf = channel.allocator.buffer(capacity: payload.utf8.count)
                             buf.writeString(payload)
@@ -859,10 +887,8 @@ final class HTTPHandler: ChannelInboundHandler {
                                 terminal: true
                             )
                         } else {
-                            let data = jsonData(["error": message])
-                            let status: HTTPResponseStatus = badRequest
-                                ? .badRequest : .internalServerError
-                            var head = HTTPResponseHead(version: .http1_1, status: status)
+                            let data = jsonData(refusal.payload)
+                            var head = HTTPResponseHead(version: .http1_1, status: refusal.status)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))
                             var buf = channel.allocator.buffer(capacity: data.count)
@@ -881,6 +907,12 @@ final class HTTPHandler: ChannelInboundHandler {
             }
             done.wait()
         }
+    }
+
+    private func respondError(_ context: ChannelHandlerContext, _ refusal: RequestRefusal,
+                              closeAfterFlush: Bool = false) {
+        respondJSON(context, status: refusal.status, data: jsonData(refusal.payload),
+                    closeAfterFlush: closeAfterFlush)
     }
 
     private func respondJSON(_ context: ChannelHandlerContext, status: HTTPResponseStatus, data: Data,
