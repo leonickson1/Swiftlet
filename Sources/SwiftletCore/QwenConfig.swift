@@ -7,7 +7,7 @@ import Foundation
 ///  - qwen3_5_moe (Qwen3.5/3.6): multimodal checkpoint with text fields under
 ///    `text_config`, rope under `rope_parameters`, split DeltaNet projections,
 ///    weights prefixed `language_model.`.
-///  - qwen4_moe (Qwen4): the qwen3_5 layout plus hyper-connection residual
+///  - qwen4_moe and qwen4_exp (Qwen4): the qwen3_5 layout plus hyper-connection residual
 ///    streams, a hashed n-gram embedding (PLE) and indexed sparse attention.
 public struct QwenConfig: Sendable {
     public enum DeltaProjectionLayout: Sendable {
@@ -144,14 +144,14 @@ public struct QwenConfig: Sendable {
 
     /// The `model_type` values this engine implements: the Qwen3.5/3.6 MoE
     /// spellings (`qwen3_5_moe`, `qwen3_6_moe`, their nested `text_config`
-    /// and `*_text` variants), Qwen4 MoE (`qwen4_moe`, `qwen4_moe_text`)
+    /// and `*_text` variants), Qwen4 MoE (`qwen4_moe`, `qwen4_exp` and their `*_text` variants)
     /// and Qwen3-Next (`qwen3_next`). Matched by prefix so a `_text` suffix
     /// or a point release still lands in its family; anything else is
     /// refused by name.
-    public static let supportedModelTypePrefixes = ["qwen3_5", "qwen3_6", "qwen3_next", "qwen4_moe"]
+    public static let supportedModelTypePrefixes = ["qwen3_5", "qwen3_6", "qwen3_next", "qwen4_moe", "qwen4_exp"]
     static let supportedFamilies =
         "Swiftlet implements Qwen3.5/3.6 MoE (qwen3_5_moe, qwen3_6_moe and their *_text variants), "
-        + "Qwen4 MoE (qwen4_moe) and Qwen3-Next (qwen3_next) only"
+        + "Qwen4 MoE (qwen4_moe, qwen4_exp) and Qwen3-Next (qwen3_next) only"
 
     /// The single deciding function for the family. Checkpoint open, the
     /// repacker and the streaming installer (before its shard plan, so a

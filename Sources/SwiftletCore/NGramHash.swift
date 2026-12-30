@@ -96,3 +96,54 @@ public struct NGramHash: Sendable, Equatable {
         return true
     }
 }
+
+/// mlx-lm stores one table per head. The Flash-Next checkpoint instead
+/// concatenates those tables, pads the end, then cuts equal row shards.
+/// Translate the row address on demand so neither path loads a whole table.
+struct NGramTable {
+    private let checkpoint: Checkpoint
+    private let prefix: String
+    private let hash: NGramHash
+    private let headDim: Int
+    private let shardRows: Int?
+
+    init(_ checkpoint: Checkpoint, prefix: String, config: QwenConfig.NGramConfig,
+         vocabSize: Int, pleIndex: Int) throws {
+        self.checkpoint = checkpoint
+        self.prefix = prefix
+        hash = NGramHash(config: config, vocabSize: vocabSize, pleIndex: pleIndex)
+        headDim = config.headDim
+        let first = prefix + "shards.0.weight"
+        if checkpoint.contains(first) {
+            let shape = try checkpoint.shape(first)
+            guard shape.count == 2, shape[0] > 0 else { throw Checkpoint.Error.badShape(first) }
+            shardRows = shape[0]
+        } else {
+            shardRows = nil
+        }
+    }
+
+    func embedding(token: Int, previous: inout [Int]) throws -> [Float] {
+        let rows = hash.rows(previous: previous, token: token)
+        var out: [Float] = []
+        out.reserveCapacity(rows.count * headDim)
+        var offset = 0
+        for (head, row) in rows.enumerated() {
+            let path: String, index: Int
+            if let shardRows {
+                let address = offset + row
+                path = prefix + "shards.\(address / shardRows)"
+                index = address % shardRows
+                offset += hash.headSizes[head]
+            } else {
+                path = prefix + "\(head)"
+                index = row
+            }
+            let slice = try checkpoint.moduleWeightSlice(path, rowRange: index..<index + 1)
+            guard slice.count == headDim else { throw Checkpoint.Error.badShape(path + ".weight") }
+            out += slice
+        }
+        previous = hash.advance(previous: previous, with: [token])
+        return out
+    }
+}

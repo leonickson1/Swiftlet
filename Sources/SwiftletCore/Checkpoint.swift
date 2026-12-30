@@ -101,6 +101,7 @@ public final class Checkpoint {
     private var files: [SafetensorsFile] = []
     private var fileURLs: [URL] = []
     private var tensorToFile: [String: Int] = [:]
+    private var needsQwen4NormOffset = false
 
     /// Parses mlx-lm's quantization block and refuses any mode this reader
     /// cannot dequantize, so every entry point (checkpoint open, repack, the
@@ -361,6 +362,12 @@ public final class Checkpoint {
         // quantization tensor the affine layout has no place for, by name,
         // before a caller dequantizes the module around it.
         try Self.checkQuantTensors(names: tensorToFile.keys)
+        // mlx-vlm leaves Qwen4's norms zero-centered. mlx-lm folds in the
+        // one when it splits the n-gram shards into per-head tables. This
+        // layout marker also survives repacking without the language_model prefix.
+        if (try? QwenConfig.modelType(fromConfig: cfg))?.hasPrefix("qwen4") == true {
+            needsQwen4NormOffset = tensorToFile.keys.contains { $0.hasSuffix(".ngram_embedding.shards.0.weight") }
+        }
     }
 
     /// Multimodal checkpoints (qwen3_5_moe) prefix text weights with
@@ -527,6 +534,13 @@ public final class Checkpoint {
     public func tensor(_ name: String) throws -> [Float] {
         let (f, n) = try fileAndName(name)
         return try f.floats(n)
+    }
+
+    /// Attention, indexer, hyper-connection and PLE norms only. The
+    /// linear-attention norm stores the actual scale in both layouts.
+    func normWeight(_ name: String) throws -> [Float] {
+        let values = try tensor(name)
+        return needsQwen4NormOffset ? values.map { 1 + $0 } : values
     }
 
     // MARK: - MLX affine dequantization
