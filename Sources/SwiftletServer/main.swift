@@ -32,6 +32,7 @@ struct ChatContent: Decodable {
     }
 
     let text: String
+    init() { text = "" }
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() {
@@ -74,7 +75,29 @@ struct StopSequences: Decodable {
 
 /// OpenAI-compatible Chat Completions request body.
 struct ChatRequest: Decodable {
-    struct Message: Decodable { let role: String; let content: ChatContent }
+    struct Message: Decodable {
+        let role: String
+        let content: ChatContent
+        let tool_calls: [ChatToolCall]?
+        let tool_call_id: String?
+
+        private enum CodingKeys: CodingKey { case role, content, tool_calls, tool_call_id }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            role = try c.decode(String.self, forKey: .role)
+            tool_calls = try c.decodeIfPresent([ChatToolCall].self, forKey: .tool_calls)
+            tool_call_id = try c.decodeIfPresent(String.self, forKey: .tool_call_id)
+            // Some clients omit content on a call instead of sending null.
+            if role == "assistant", tool_calls?.isEmpty == false, !c.contains(.content) {
+                content = ChatContent()
+            } else {
+                content = try c.decode(ChatContent.self, forKey: .content)
+            }
+        }
+    }
+    let tools: [ChatTool]?
+    let tool_choice: ToolChoice?
     let messages: [Message]
     let stream: Bool?
     let n: Int?
@@ -529,11 +552,27 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 @Sendable func completionPayload(
     id: String, text: String?, delta: String?, finish: String?,
     usage: (prompt: Int, completion: Int)? = nil,
+    calls: [ChatToolCall] = [], firstIndex: Int = 0,
     model: String = modelName
 ) -> [String: Any] {
     var choice: [String: Any] = ["index": 0]
-    if let text { choice["message"] = ["role": "assistant", "content": text] }
-    if let delta { choice["delta"] = ["content": delta] }
+    if let text {
+        var message: [String: Any] = ["role": "assistant", "content": text]
+        if !calls.isEmpty {
+            message["tool_calls"] = calls.map { $0.payload() }
+            if text.isEmpty { message["content"] = NSNull() }
+        }
+        choice["message"] = message
+    }
+    if let delta {
+        if calls.isEmpty {
+            choice["delta"] = ["content": delta]
+        } else {
+            choice["delta"] = ["tool_calls": calls.enumerated().map {
+                $0.element.payload(index: firstIndex + $0.offset)
+            }]
+        }
+    }
     if delta != nil {
         // OpenAI streaming choices carry the key on every chunk; it is null
         // until the terminal chunk supplies "stop" or "length".
@@ -679,10 +718,12 @@ final class HTTPHandler: ChannelInboundHandler {
         let bytes: [UInt8] = body.getBytes(at: 0, length: body.readableBytes) ?? []
         let data = Data(bytes)
         let request: ChatRequest
+        let prompt: SwiftletSession.ChatPrompt
         let maxNew: Int
         let seed: UInt64?
         do {
             request = try JSONDecoder().decode(ChatRequest.self, from: data)
+            prompt = try request.prompt(foldDeveloperRole: foldDeveloperRole)
             maxNew = try requestedMaxNew(request)
             seed = try requestedSeed(request)
         } catch {
@@ -692,7 +733,6 @@ final class HTTPHandler: ChannelInboundHandler {
             respondError(context, requestRefusal(for: error))
             return
         }
-        let messages = chatMessages(request, foldDeveloperRole: foldDeveloperRole)
         let streaming = request.stream ?? false
         let id = "chatcmpl-\(UUID().uuidString.prefix(8))"
         let eventLoop = context.eventLoop
@@ -734,7 +774,7 @@ final class HTTPHandler: ChannelInboundHandler {
             if let p = request.top_p { o.topP = p }
             if let p = request.presence_penalty { o.presencePenalty = p }
             if let p = request.frequency_penalty { o.frequencyPenalty = p }
-            if let n = request.no_repeat_ngram { o.noRepeatNGram = max(0, n) }
+            if let n = request.requestedNGram { o.noRepeatNGram = max(0, n) }
             if let m = request.min_tokens {
                 // A client's own minimum is a hard floor, with no early stop.
                 o.minNew = max(0, m)
@@ -801,16 +841,28 @@ final class HTTPHandler: ChannelInboundHandler {
             Task {
                 defer { done.signal() }
                 do {
-                    var fullText = ""
-                    for try await delta in session.streamChat(
-                        messages: messages, maxNew: maxNew, options: options,
-                        cancellation: cancellation
-                    ) {
-                        fullText += delta
-                        if streaming {
-                            writeSSE(completionPayload(id: id, text: nil, delta: delta, finish: nil))
+                    var output = ToolCallStream(tools: request.activeTools)
+                    func send(_ parts: [ToolCallStream.Part]) {
+                        guard streaming else { return }
+                        for part in parts {
+                            switch part {
+                            case .text(let text):
+                                writeSSE(completionPayload(id: id, text: nil, delta: text, finish: nil))
+                            case .call(let call, let index):
+                                writeSSE(completionPayload(id: id, text: nil, delta: "", finish: nil,
+                                                           calls: [call], firstIndex: index))
+                            }
                         }
                     }
+                    for try await delta in session.streamChat(
+                        prompt: prompt, maxNew: maxNew, options: options,
+                        cancellation: cancellation
+                    ) {
+                        send(output.consume(delta))
+                    }
+                    send(output.finish())
+                    let fullText = output.text
+                    let calls = output.calls
                     let m = session.lastMetrics
                     FileHandle.standardError.write(Data(String(
                         format: "[%@] %d prompt + %d generated, ttft %.1fs, %.2f tok/s\n",
@@ -825,7 +877,8 @@ final class HTTPHandler: ChannelInboundHandler {
                             return
                         }
                         owner.stopHeartbeat(id: id)
-                        let finishReason = openAIFinishReason(m.finishReason)
+                        let finishReason = calls.isEmpty || m.finishReason == .cancelled
+                            ? openAIFinishReason(m.finishReason) : "tool_calls"
                         if streaming {
                             // The finish chunk, [DONE], and the HTTP end must
                             // land in this order on the wire. Write them here
@@ -850,7 +903,7 @@ final class HTTPHandler: ChannelInboundHandler {
                         } else {
                             let data = jsonData(completionPayload(
                                 id: id, text: fullText, delta: nil, finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens)))
+                                usage: (m.promptTokens, m.generatedTokens), calls: calls))
                             var head = HTTPResponseHead(version: .http1_1, status: .ok)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))

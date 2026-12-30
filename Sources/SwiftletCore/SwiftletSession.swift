@@ -82,6 +82,7 @@ public final class SwiftletSession: @unchecked Sendable {
     private let encodeText: (String) -> [Int]
     private let decodeTokens: ([Int]) -> String
     private let renderMessages: ([[String: String]]) throws -> [Int]
+    private let renderTools: ([Message], [ToolSpec]?) throws -> [Int]
     private let generationCleanupHook: (() -> Void)?
     private let metricsLock = NSLock()
     private var _lastMetrics = Metrics()
@@ -146,28 +147,47 @@ public final class SwiftletSession: @unchecked Sendable {
         renderMessages = {
             try Self.renderChatTemplate($0, tokenizer: tokenizer, modelType: modelType, bareThinkTag: thinkSwitch)
         }
+        renderTools = { messages, tools in
+            try tokenizer.applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: ["enable_thinking": false])
+        }
         generator = TextGenerator(model: model)
-        // Special tokens (think tags, chat markup, FIM markers, vision and
-        // tool tags) are never legitimate chat output, but a model pushed off
-        // a momentarily-banned EOS will land on one of them: greedy 80B
-        // emitted a literal <|fim_middle|> when its natural stop was gated.
-        // Ban every added special token from sampling except the real stop
-        // tokens (the same mechanism as HF's SuppressTokensLogitsProcessor).
-        var banned = Set<Int>()
+        // When EOS is gated, greedy 80B can emit a marker such as
+        // <|fim_middle|>. Keep blocking all added tokens except real
+        // stops and, only for requests with tools, the two call tags.
         let tokCfgURL = modelDir.appendingPathComponent("tokenizer_config.json")
-        if let cfg = try? JSONSerialization.jsonObject(with: Data(contentsOf: tokCfgURL)) as? [String: Any],
+        bans = Self.tokenBans(config: try? Data(contentsOf: tokCfgURL),
+                              eos: generator.eosTokens, encode: encodeText)
+    }
+
+    /// Both lists are immutable across requests. Qwen3-Next and Qwen4
+    /// disagree on whether the tool delimiters are marked special.
+    private static func tokenBans(
+        config: Data?, eos: Set<Int>, encode: (String) -> [Int]
+    ) -> (plain: Set<Int>, withTools: Set<Int>) {
+        var banned = Set<Int>()
+        var toolTags = Set<Int>()
+        if let config,
+           let cfg = try? JSONSerialization.jsonObject(with: config) as? [String: Any],
            let added = cfg["added_tokens_decoder"] as? [String: Any] {
-            for key in added.keys { if let id = Int(key) { banned.insert(id) } }
+            for (key, value) in added {
+                guard let id = Int(key) else { continue }
+                banned.insert(id)
+                let content = (value as? [String: Any])?["content"] as? String
+                if content == "<tool_call>" || content == "</tool_call>" {
+                    toolTags.insert(id)
+                }
+            }
         }
         if banned.isEmpty {
             // No readable token config: fall back to banning the known-bad ones.
             for tag in ["<think>", "</think>", "<|im_start|>"] {
-                let ids = tokenizer.encode(text: tag)
+                let ids = encode(tag)
                 if ids.count == 1 { banned.formUnion(ids) }
             }
         }
-        banned.subtract(generator.eosTokens)
-        suppressedIds = banned
+        banned.subtract(eos)
+        return (banned, banned.subtracting(toolTags))
     }
 
     /// Dependency-injected construction for deterministic session-boundary
@@ -178,7 +198,11 @@ public final class SwiftletSession: @unchecked Sendable {
         encodeText: @escaping (String) -> [Int],
         decodeTokens: @escaping ([Int]) -> String,
         renderMessages: @escaping ([[String: String]]) throws -> [Int],
+        renderTools: @escaping ([Message], [ToolSpec]?) throws -> [Int] = { _, _ in
+            throw TokenizerError.missingChatTemplate
+        },
         suppressedIds: Set<Int> = [],
+        tokenizerConfig: Data? = nil,
         usesThinkPrompt: Bool = false,
         generationCleanupHook: (() -> Void)? = nil,
         cacheBudgetGB: Double = 2
@@ -193,13 +217,18 @@ public final class SwiftletSession: @unchecked Sendable {
         self.encodeText = encodeText
         self.decodeTokens = decodeTokens
         self.renderMessages = renderMessages
-        self.suppressedIds = suppressedIds
+        self.renderTools = renderTools
+        if let tokenizerConfig {
+            bans = Self.tokenBans(config: tokenizerConfig, eos: generator.eosTokens, encode: encodeText)
+        } else {
+            bans = (suppressedIds, suppressedIds)
+        }
         self.usesThinkPrompt = usesThinkPrompt
         self.closedThinkBlock = usesThinkPrompt ? "<think>\n\n</think>\n\n" : ""
         self.generationCleanupHook = generationCleanupHook
     }
 
-    private let suppressedIds: Set<Int>
+    private let bans: (plain: Set<Int>, withTools: Set<Int>)
     private let usesThinkPrompt: Bool
     /// The empty think block a continuation turn's generation prompt ends
     /// with, matching the template's reasoning-off rendering ("" for
@@ -217,6 +246,9 @@ public final class SwiftletSession: @unchecked Sendable {
     private var lastMessages: [[String: String]] = []
     private var lastReplyText = ""
     private var statePrimed = false
+    // Tool turns can share the same (often empty) assistant text while calling
+    // different functions. Reuse only an exact prefix of the rendered tokens.
+    private var toolPrefix: [Int] = []
 
     /// Drops the cached conversation (e.g. when the user starts a new chat).
     /// A generation in flight is cancelled first, then the reset is ordered
@@ -240,6 +272,7 @@ public final class SwiftletSession: @unchecked Sendable {
         lastMessages = []
         lastReplyText = ""
         statePrimed = false
+        toolPrefix = []
     }
 
     // Memory-pressure shrink coordination: shrinkCache replaces the expert
@@ -508,11 +541,11 @@ public final class SwiftletSession: @unchecked Sendable {
     /// `rng` is the request's randomness source (see `SamplerRNG`).
     /// The probability the model gives to stopping now, over the tokens it
     /// may actually produce (suppressed ids excluded, as in `sample`).
-    func eosProbability(_ logitsIn: [Float]) -> Float {
+    func eosProbability(_ logitsIn: [Float], suppressing ids: Set<Int>? = nil) -> Float {
         var logits = logitsIn
         let vocab = min(config.vocabSize, logits.count)
         guard vocab > 0 else { return 0 }
-        for t in suppressedIds where t >= 0 && t < vocab { logits[t] = -.infinity }
+        for t in ids ?? bans.plain where t >= 0 && t < vocab { logits[t] = -.infinity }
         var top = -Float.infinity
         for v in 0..<vocab where logits[v] > top { top = logits[v] }
         guard top.isFinite else { return 0 }
@@ -524,7 +557,7 @@ public final class SwiftletSession: @unchecked Sendable {
     }
 
     private func sample(_ logitsIn: [Float], options: GenerationOptions,
-                        generated: [Int], seen: [Int: Int], banEOS: Bool,
+                        generated: [Int], seen: [Int: Int], banEOS: Bool, suppressedIds: Set<Int>,
                         rng: inout SamplerRNG) -> Int {
         var logits = logitsIn
         let vocab = min(config.vocabSize, logits.count)
@@ -597,6 +630,20 @@ public final class SwiftletSession: @unchecked Sendable {
         options: GenerationOptions = GenerationOptions(),
         cancellation: GenerationCancellation? = nil
     ) -> AsyncThrowingStream<String, Swift.Error> {
+        streamChat(prompt: .text(messages), maxNew: maxNew, options: options, cancellation: cancellation)
+    }
+
+    /// Keep the server's structured history inside the package. Plain callers
+    /// retain the original role/content API and its continuation logic.
+    package enum ChatPrompt: Sendable {
+        case text([[String: String]])
+        case tools(messages: [Message], definitions: [ToolSpec]?)
+    }
+
+    package func streamChat(
+        prompt: ChatPrompt, maxNew: Int, options: GenerationOptions,
+        cancellation: GenerationCancellation? = nil
+    ) -> AsyncThrowingStream<String, Swift.Error> {
         AsyncThrowingStream { continuation in
             let control = cancellation ?? GenerationCancellation()
             continuation.onTermination = { termination in
@@ -627,11 +674,27 @@ public final class SwiftletSession: @unchecked Sendable {
                     }
 
                     let suffix: [Int]
-                    if let delta = self.continuationIds(messages) {
-                        suffix = delta
-                    } else {
-                        self.resetConversationState()
-                        suffix = try self.freshPromptIds(messages)
+                    let suppressedIds: Set<Int>
+                    switch prompt {
+                    case .text(let messages):
+                        suppressedIds = self.bans.plain
+                        if let delta = self.continuationIds(messages) {
+                            suffix = delta
+                        } else {
+                            self.resetConversationState()
+                            suffix = try self.freshPromptIds(messages)
+                        }
+                    case .tools(let messages, let definitions):
+                        suppressedIds = definitions?.isEmpty == false ? self.bans.withTools : self.bans.plain
+                        let ids = try self.renderTools(messages, definitions)
+                        let prefix = self.toolPrefix
+                        if !prefix.isEmpty, self.convState.position == prefix.count,
+                           ids.count > prefix.count, ids.starts(with: prefix) {
+                            suffix = Array(ids.dropFirst(prefix.count))
+                        } else {
+                            self.resetConversationState()
+                            suffix = ids
+                        }
                     }
                     // Admission runs before any model call, so a rejection
                     // leaves the cached conversation exactly as the client
@@ -695,14 +758,14 @@ public final class SwiftletSession: @unchecked Sendable {
                                 eosAllowed = tail || eosIsTop || generated.count >= 300
                             } else if let threshold = options.earlyStopProbability,
                                       !generated.isEmpty {
-                                eosAllowed = self.eosProbability(logits) >= threshold
+                                eosAllowed = self.eosProbability(logits, suppressing: suppressedIds) >= threshold
                             } else {
                                 eosAllowed = false
                             }
                             let best = self.sample(
                                 logits, options: options, generated: generated,
                                 seen: generatedCounts, banEOS: !eosAllowed,
-                                rng: &samplerRNG
+                                suppressedIds: suppressedIds, rng: &samplerRNG
                             )
                             if self.generator.eosTokens.contains(best) {
                                 finishReason = .stop
@@ -786,9 +849,15 @@ public final class SwiftletSession: @unchecked Sendable {
                     let reusable = finishReason != .cancelled
                         && !matchedTextStop && !generated.isEmpty
                     if reusable {
-                        self.lastMessages = messages
-                        self.lastReplyText = stopFilter.output
-                        self.statePrimed = true
+                        switch prompt {
+                        case .text(let messages):
+                            self.lastMessages = messages
+                            self.lastReplyText = stopFilter.output
+                            self.statePrimed = true
+                        case .tools:
+                            self.toolPrefix.append(contentsOf: suffix)
+                            self.toolPrefix.append(contentsOf: generated)
+                        }
                     } else {
                         self.resetConversationState()
                     }

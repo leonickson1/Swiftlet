@@ -134,7 +134,9 @@ import Testing
     /// A session over the tiny model whose EOS is token 66 ("B"), returning
     /// the same logits at every step, with greedy options and no repetition
     /// guards so only the EOS gate decides when generation ends.
-    private func eosSession(_ logits: [Float]) throws -> (SwiftletSession, URL) {
+    private func eosSession(
+        _ logits: [Float], tokenizerConfig: Data? = nil
+    ) throws -> (SwiftletSession, URL) {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftlet-early-stop-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -151,7 +153,9 @@ import Testing
             decodeTokens: { tokens in
                 String(String.UnicodeScalarView(tokens.compactMap { Unicode.Scalar($0) }))
             },
-            renderMessages: { _ in [10] })
+            renderMessages: { _ in [10] },
+            renderTools: { _, _ in [10] },
+            tokenizerConfig: tokenizerConfig)
         return (session, tempDir)
     }
 
@@ -168,6 +172,39 @@ import Testing
         options.frequencyPenalty = 0
         options.noRepeatNGram = 0
         return options
+    }
+
+    // Qwen3-Next-80B lists the tool tags with special=false, Qwen4 with
+    // special=true. Remap the tokens to tiny vocab IDs. EOS ("B") beats
+    // either tag individually but has less than half the probability when
+    // both are available. FIM must stay suppressed throughout.
+    @Test(arguments: [67, 68], [false, true])
+    func onlyActiveToolsCanSampleToolTags(tag: Int, special: Bool) async throws {
+        let config = Data("""
+        {"added_tokens_decoder": {
+            "66": {"content": "<|im_end|>", "special": true},
+            "67": {"content": "<tool_call>", "special": \(special)},
+            "68": {"content": "</tool_call>", "special": \(special)},
+            "69": {"content": "<|fim_middle|>", "special": true}
+        }}
+        """.utf8)
+        var logits = try tinyLogits([65: 1, 66: 10, 67: 9.5, 68: 9.5, 69: 12])
+        logits[tag] = 9.8
+        let (session, dir) = try eosSession(logits, tokenizerConfig: config)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func sample(_ prompt: SwiftletSession.ChatPrompt) async throws -> String {
+            try await collect(session.streamChat(prompt: prompt, maxNew: 2, options: guardlessGreedy))
+        }
+        let plain = SwiftletSession.ChatPrompt.text([["role": "user", "content": "hi"]])
+        #expect(try await sample(plain) == "A")
+        let active = SwiftletSession.ChatPrompt.tools(messages: [], definitions: [["type": "function"]])
+        #expect(try await sample(active) == (tag == 67 ? "CC" : "DD"))
+        // A previous call may still require structured rendering when
+        // tool_choice is none on the current request.
+        #expect(try await sample(.tools(messages: [], definitions: nil)) == "A")
+        #expect(try await sample(.tools(messages: [], definitions: [])) == "A")
+        #expect(try await sample(plain) == "A")
     }
 
     /// A short answer the model is sure of ends before `minNew`: EOS ("B")
