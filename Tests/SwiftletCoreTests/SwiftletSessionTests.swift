@@ -226,6 +226,32 @@ import Testing
         #expect(model.calls[12].tokens == [90])
     }
 
+    /// Plain and tool requests share one record of fed ids, so each kind of
+    /// turn continues the other when its rendered prompt extends that record.
+    @Test func plainAndToolTurnsContinueEachOther() async throws {
+        let model = try SessionProbeModel(
+            modelDir: Self.fixturesDir.appendingPathComponent("tiny-model"), blockFirstCall: false
+        )
+        let session = SwiftletSession(
+            testingModel: model, modelDir: model.modelDir, encodeText: { _ in [30] },
+            decodeTokens: { _ in "A" },
+            // 65 is the probe's generated token.
+            renderMessages: { $0.count == 1 ? [10] : [10, 65, 11, 65, 12] },
+            renderTools: { _, _ in [10, 65, 11] }
+        )
+        let user = ["role": "user", "content": "weather"]
+        for try await _ in session.streamChat(messages: [user], maxNew: 1, options: .greedy) {}
+        let toolTurn = session.streamChat(
+            prompt: .tools(messages: [["role": "user", "content": "weather"]], definitions: nil),
+            maxNew: 1, options: .greedy
+        )
+        for try await _ in toolTurn {}
+        for try await _ in session.streamChat(messages: [user, user], maxNew: 1, options: .greedy) {}
+
+        #expect(model.calls.map(\.tokens) == [[10], [65], [11], [65], [12], [65]])
+        #expect(Set(model.calls.map(\.stateID)).count == 1)
+    }
+
     /// Issue #9: a token boundary that splits a multi-byte character decodes
     /// to a trailing U+FFFD, which must be held back, never emitted or stored
     /// as printed text (it poisons the prefix check and the EOS gate).
