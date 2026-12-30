@@ -82,6 +82,7 @@ public final class SwiftletSession: @unchecked Sendable {
     private let encodeText: (String) -> [Int]
     private let decodeTokens: ([Int]) -> String
     private let renderMessages: ([[String: String]]) throws -> [Int]
+    private let renderTools: ([Message], [ToolSpec]?) throws -> [Int]
     private let generationCleanupHook: (() -> Void)?
     private let metricsLock = NSLock()
     private var _lastMetrics = Metrics()
@@ -146,6 +147,10 @@ public final class SwiftletSession: @unchecked Sendable {
         renderMessages = {
             try Self.renderChatTemplate($0, tokenizer: tokenizer, modelType: modelType, bareThinkTag: thinkSwitch)
         }
+        renderTools = { messages, tools in
+            try tokenizer.applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: ["enable_thinking": false])
+        }
         generator = TextGenerator(model: model)
         // Special tokens (think tags, chat markup, FIM markers, vision and
         // tool tags) are never legitimate chat output, but a model pushed off
@@ -178,6 +183,9 @@ public final class SwiftletSession: @unchecked Sendable {
         encodeText: @escaping (String) -> [Int],
         decodeTokens: @escaping ([Int]) -> String,
         renderMessages: @escaping ([[String: String]]) throws -> [Int],
+        renderTools: @escaping ([Message], [ToolSpec]?) throws -> [Int] = { _, _ in
+            throw TokenizerError.missingChatTemplate
+        },
         suppressedIds: Set<Int> = [],
         usesThinkPrompt: Bool = false,
         generationCleanupHook: (() -> Void)? = nil,
@@ -193,6 +201,7 @@ public final class SwiftletSession: @unchecked Sendable {
         self.encodeText = encodeText
         self.decodeTokens = decodeTokens
         self.renderMessages = renderMessages
+        self.renderTools = renderTools
         self.suppressedIds = suppressedIds
         self.usesThinkPrompt = usesThinkPrompt
         self.closedThinkBlock = usesThinkPrompt ? "<think>\n\n</think>\n\n" : ""
@@ -217,6 +226,9 @@ public final class SwiftletSession: @unchecked Sendable {
     private var lastMessages: [[String: String]] = []
     private var lastReplyText = ""
     private var statePrimed = false
+    // Tool turns can share the same (often empty) assistant text while calling
+    // different functions. Reuse only an exact prefix of the rendered tokens.
+    private var toolPrefix: [Int] = []
 
     /// Drops the cached conversation (e.g. when the user starts a new chat).
     /// A generation in flight is cancelled first, then the reset is ordered
@@ -240,6 +252,7 @@ public final class SwiftletSession: @unchecked Sendable {
         lastMessages = []
         lastReplyText = ""
         statePrimed = false
+        toolPrefix = []
     }
 
     // Memory-pressure shrink coordination: shrinkCache replaces the expert
@@ -597,6 +610,20 @@ public final class SwiftletSession: @unchecked Sendable {
         options: GenerationOptions = GenerationOptions(),
         cancellation: GenerationCancellation? = nil
     ) -> AsyncThrowingStream<String, Swift.Error> {
+        streamChat(prompt: .text(messages), maxNew: maxNew, options: options, cancellation: cancellation)
+    }
+
+    /// Keep the server's structured history inside the package. Plain callers
+    /// retain the original role/content API and its continuation logic.
+    package enum ChatPrompt: Sendable {
+        case text([[String: String]])
+        case tools(messages: [Message], definitions: [ToolSpec]?)
+    }
+
+    package func streamChat(
+        prompt: ChatPrompt, maxNew: Int, options: GenerationOptions,
+        cancellation: GenerationCancellation? = nil
+    ) -> AsyncThrowingStream<String, Swift.Error> {
         AsyncThrowingStream { continuation in
             let control = cancellation ?? GenerationCancellation()
             continuation.onTermination = { termination in
@@ -627,11 +654,24 @@ public final class SwiftletSession: @unchecked Sendable {
                     }
 
                     let suffix: [Int]
-                    if let delta = self.continuationIds(messages) {
-                        suffix = delta
-                    } else {
-                        self.resetConversationState()
-                        suffix = try self.freshPromptIds(messages)
+                    switch prompt {
+                    case .text(let messages):
+                        if let delta = self.continuationIds(messages) {
+                            suffix = delta
+                        } else {
+                            self.resetConversationState()
+                            suffix = try self.freshPromptIds(messages)
+                        }
+                    case .tools(let messages, let definitions):
+                        let ids = try self.renderTools(messages, definitions)
+                        let prefix = self.toolPrefix
+                        if !prefix.isEmpty, self.convState.position == prefix.count,
+                           ids.count > prefix.count, ids.starts(with: prefix) {
+                            suffix = Array(ids.dropFirst(prefix.count))
+                        } else {
+                            self.resetConversationState()
+                            suffix = ids
+                        }
                     }
                     // Admission runs before any model call, so a rejection
                     // leaves the cached conversation exactly as the client
@@ -786,9 +826,15 @@ public final class SwiftletSession: @unchecked Sendable {
                     let reusable = finishReason != .cancelled
                         && !matchedTextStop && !generated.isEmpty
                     if reusable {
-                        self.lastMessages = messages
-                        self.lastReplyText = stopFilter.output
-                        self.statePrimed = true
+                        switch prompt {
+                        case .text(let messages):
+                            self.lastMessages = messages
+                            self.lastReplyText = stopFilter.output
+                            self.statePrimed = true
+                        case .tools:
+                            self.toolPrefix.append(contentsOf: suffix)
+                            self.toolPrefix.append(contentsOf: generated)
+                        }
                     } else {
                         self.resetConversationState()
                     }
