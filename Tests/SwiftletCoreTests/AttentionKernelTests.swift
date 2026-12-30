@@ -7,7 +7,10 @@ import Testing
 /// CPU attention core): query extraction + RMSNorm + partial RoPE, KV append
 /// into position-indexed cache rows (K normed + roped, V verbatim), and gated
 /// GQA softmax attention over the cached rows.
-@Suite struct AttentionKernelTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct AttentionKernelTests {
     struct Geometry {
         let H: Int      // query heads
         let KVH: Int    // kv heads

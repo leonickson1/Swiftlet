@@ -8,7 +8,10 @@ import Testing
 /// The test idea from strata 061c5420 and ds4 381808d; no donor code copied.
 /// Keep the process footprint independent of other suites, which Swift
 /// Testing may run concurrently in the parent process.
-@Suite struct MemoryFlatTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct MemoryFlatTests {
     private static let steps = 40
     private static let baselineStep = 7
     private static let childKey = "SWIFTLET_MEMORY_FLAT_CHILD"

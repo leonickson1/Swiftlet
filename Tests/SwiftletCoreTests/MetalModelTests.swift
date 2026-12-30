@@ -5,7 +5,10 @@ import Testing
 /// The Metal runtime must reproduce the CPU reference: same greedy tokens,
 /// near-identical logits, on both quantized (int4) and plain (f32) tiny models
 /// and both DeltaNet layouts.
-@Suite struct MetalModelTests {
+@Suite(
+    .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU")
+)
+struct MetalModelTests {
     /// S3a whole-step aggregate regression baseline. These counts intentionally
     /// do not assign work to phases or make timeline/performance claims.
     struct FastPathBaseline {
