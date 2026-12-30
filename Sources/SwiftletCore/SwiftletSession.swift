@@ -34,10 +34,19 @@ public final class SwiftletSession: @unchecked Sendable {
         /// 0 disables it; 3 is the standard safe value (short legitimate repeats
         /// in code, like indentation or operators, stay allowed).
         public var noRepeatNGram: Int = 3
-        /// EOS is banned until this many tokens exist. Quantized models given
-        /// a "be concise" system prompt put real probability on stopping after
-        /// 1-2 tokens ("I can" <eos>); a minimum length makes that impossible.
+        /// EOS is banned until this many tokens exist, unless
+        /// `earlyStopProbability` lets a confident stop through. Quantized
+        /// models given a "be concise" system prompt put real probability on
+        /// stopping after 1-2 tokens ("I can" <eos>); a minimum length makes
+        /// that impossible.
         public var minNew: Int = 8
+        /// Below `minNew`, EOS is still allowed once the reply has a token if
+        /// the model gives stopping at least this probability. A complete
+        /// short answer ("518", "Canberra", "Yes") puts 0.8 to 1.0 on stopping
+        /// on Qwen3-Next-80B, Qwen4-35B and Qwen3.8-Flash-Next, while a curt
+        /// non-answer ("Yes." to "Can you help me plan a trip?") puts about 0.3
+        /// on it. Nil makes `minNew` a hard minimum.
+        public var earlyStopProbability: Float? = 0.5
         /// Text sequences that end generation without being emitted. Potential
         /// prefixes are held across token boundaries, so split stop strings do
         /// not leak into a streamed response.
@@ -497,6 +506,23 @@ public final class SwiftletSession: @unchecked Sendable {
     /// so far; top-k/top-p/temperature otherwise standard. `generated` is the
     /// ordered history, used only for the no-repeat-n-gram loop guard.
     /// `rng` is the request's randomness source (see `SamplerRNG`).
+    /// The probability the model gives to stopping now, over the tokens it
+    /// may actually produce (suppressed ids excluded, as in `sample`).
+    func eosProbability(_ logitsIn: [Float]) -> Float {
+        var logits = logitsIn
+        let vocab = min(config.vocabSize, logits.count)
+        guard vocab > 0 else { return 0 }
+        for t in suppressedIds where t >= 0 && t < vocab { logits[t] = -.infinity }
+        var top = -Float.infinity
+        for v in 0..<vocab where logits[v] > top { top = logits[v] }
+        guard top.isFinite else { return 0 }
+        var total: Float = 0
+        for v in 0..<vocab { total += expf(logits[v] - top) }
+        var eos: Float = 0
+        for t in generator.eosTokens where t >= 0 && t < vocab { eos += expf(logits[t] - top) }
+        return total > 0 ? eos / total : 0
+    }
+
     private func sample(_ logitsIn: [Float], options: GenerationOptions,
                         generated: [Int], seen: [Int: Int], banEOS: Bool,
                         rng: inout SamplerRNG) -> Int {
@@ -664,8 +690,15 @@ public final class SwiftletSession: @unchecked Sendable {
                                 for v in 1..<vocab where logits[v] > logits[best] { best = v }
                                 return self.generator.eosTokens.contains(best)
                             }()
-                            let eosAllowed = generated.count >= options.minNew
-                                && (tail || eosIsTop || generated.count >= 300)
+                            let eosAllowed: Bool
+                            if generated.count >= options.minNew {
+                                eosAllowed = tail || eosIsTop || generated.count >= 300
+                            } else if let threshold = options.earlyStopProbability,
+                                      !generated.isEmpty {
+                                eosAllowed = self.eosProbability(logits) >= threshold
+                            } else {
+                                eosAllowed = false
+                            }
                             let best = self.sample(
                                 logits, options: options, generated: generated,
                                 seen: generatedCounts, banEOS: !eosAllowed,

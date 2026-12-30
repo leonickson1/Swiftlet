@@ -92,7 +92,8 @@ struct ChatRequest: Decodable {
     // quantized checkpoint (issue #13), and JSON is the case they penalise: its
     // structural trigrams (`",\n  "`, `": "`) recur on every key, so
     // noRepeatNGram bans the opening quote of the second key outright, and
-    // minNew forces generation past a complete short object. Callers that want
+    // minNew can force generation past a complete short object unless the
+    // model is confident it is done. Callers that want
     // machine-readable output need to turn them down; callers that want prose
     // keep today's behaviour by not sending them.
     let presence_penalty: Float?
@@ -734,7 +735,11 @@ final class HTTPHandler: ChannelInboundHandler {
             if let p = request.presence_penalty { o.presencePenalty = p }
             if let p = request.frequency_penalty { o.frequencyPenalty = p }
             if let n = request.no_repeat_ngram { o.noRepeatNGram = max(0, n) }
-            if let m = request.min_tokens { o.minNew = max(0, m) }
+            if let m = request.min_tokens {
+                // A client's own minimum is a hard floor, with no early stop.
+                o.minNew = max(0, m)
+                o.earlyStopProbability = nil
+            }
             o.stopSequences = request.stop?.values ?? []
             o.seed = seed
             return o
