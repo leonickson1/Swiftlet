@@ -386,6 +386,24 @@ PY
 The API key is required by the client library but ignored by the server, so any
 non-empty string is fine.
 
+### Function calls
+
+On a model with a tool-aware chat template, pass OpenAI function definitions
+in `tools`. Use `tool_choice="auto"` (the default) or `"none"` to disable new
+calls. `"required"` and named choices return HTTP 400.
+
+When `finish_reason` is `"tool_calls"`, keep the assistant message in the
+history. Your client decides whether to run each function. Check its name
+and parse and validate `call.function.arguments` before using it. Append one
+message per result, for example
+`{"role": "tool", "tool_call_id": call.id, "content": "17°C"}` in Python,
+then send the updated history with the same tools. For streaming, collect
+`delta.tool_calls` by `index`. Text outside the calls stays in `content`.
+
+Qwen repeats parameter tags for each argument. With tools enabled the server
+defaults to `no_repeat_ngram=0` so the repetition filter permits those tags.
+An explicit setting still takes precedence.
+
 ### Any OpenAI-compatible CLI
 
 Tools like aider and the OpenAI CLI read these two variables:
