@@ -32,6 +32,14 @@ Swiftlet builds on the work of several open-source projects.
   templates.
 - **swift-nio** (Apache 2.0), Apple Inc.: the loopback HTTP server.
 
+## Swiftlet Chat
+
+- **macai** (Apache 2.0), Renat Notfullin and the macai contributors,
+  https://github.com/Renset/macai: the Mac app in `SwiftletChat/` is a
+  modified version of macai. `SwiftletChat/LICENSE.md` is macai's license and
+  `SwiftletChat/NOTICE` lists the changes. Its own dependencies (AttributedText,
+  Highlightr, KeychainAccess, SwiftMath) are pinned in the Xcode project.
+
 ## Model weights
 
 Model weights are not distributed with this project. The Qwen3-Next and

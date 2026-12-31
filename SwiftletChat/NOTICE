@@ -1,0 +1,25 @@
+Swiftlet Chat
+Copyright 2026 Monish Soundar Raj
+
+This product is a modified version of macai
+(https://github.com/Renset/macai), copyright Renat Notfullin and the macai
+contributors, licensed under the Apache License, Version 2.0 (see LICENSE.md).
+
+Changes from macai, starting from macai commit 99300f7 (2026-08-16):
+- Added the Swiftlet service: the app finds swiftlet-server, starts it with
+  the chosen model, waits until it answers, and stops it when the app quits
+  (macai/Swiftlet/).
+- Removed the hosted providers (OpenAI Responses, Claude, Gemini, xAI,
+  Perplexity, DeepSeek, OpenRouter, Ollama's native API) and the provider
+  template gallery. Any server that speaks the Chat Completions API still
+  works through the "OpenAI-compatible server" service.
+- Removed iCloud sync, the App Sandbox and the Sparkle updater; the app is
+  ad-hoc signed and updated through Homebrew.
+- Replaced macai's upgrade patches for older macai databases with
+  first-launch setup, and moved the database to
+  ~/Library/Application Support/Swiftlet Chat.
+- Chat names for the Swiftlet service come from the first message, and the
+  Swiftlet service sends the whole chat and a reply limit (max_tokens).
+- New name, bundle identifier, icon and Keychain service name.
+
+Swift files changed from macai carry a note saying so in their header.
