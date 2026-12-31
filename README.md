@@ -192,9 +192,11 @@ swift build -c release
 #   python3 scripts/verify_container.py <base-url or org/repo> <container-dir>
 
 # Chat (applies the model chat template, disables the reasoning block,
-# keeps conversation state so follow-ups prefill only the new turn):
+# keeps conversation state so follow-ups prefill only the new turn;
+# piped stdin becomes the prompt, or is appended to the last turn):
 .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack \
   "What is the capital of Spain?" "And what about France?"
+git diff | .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack "Review this diff"
 
 # One-shot generation with stats:
 .build/release/swiftlet generate ~/models/qwen3.6-35b.qpack \
