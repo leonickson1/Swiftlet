@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for CLI diagnostics. Run after `swift build`."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +45,32 @@ class CommandFailures(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("layers:", result.stdout)
         self.assertEqual(result.stderr, "")
+
+    def test_json_reports(self):
+        for arguments, size in [
+            (["sysinfo"], "ram_bytes"),
+            (["info", "qwen4-35b"], "ngram_table_bytes"),
+            (["info", str(Path(__file__).resolve().parents[1] / "fixtures/tiny-model")],
+             "expert_pool_bytes"),
+        ]:
+            with self.subTest(arguments=arguments):
+                result = self.run_command("swiftlet", [*arguments, "--json"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                report = json.loads(result.stdout)
+                self.assertEqual(list(report), sorted(report))
+                self.assertTrue(report["swiftlet_version"])
+                self.assertIs(type(report[size]), int)
+                if size == "expert_pool_bytes":
+                    self.assertIsNone(report["ngram_table_bytes"])
+
+    def test_unknown_report_flags_leave_stdout_empty(self):
+        for arguments in (["sysinfo"], ["info", "qwen4-35b"]):
+            with self.subTest(arguments=arguments):
+                result = self.run_command("swiftlet", [*arguments, "--json", "--typo"])
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("--typo", result.stderr)
 
     @staticmethod
     def run_command(executable, arguments):
