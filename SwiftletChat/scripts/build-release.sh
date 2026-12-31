@@ -19,6 +19,9 @@ codesign --verify --deep --strict "$app"
 mkdir -p "$out"
 zip="$out/Swiftlet-Chat-$version.zip"
 rm -f "$zip"
-ditto -c -k --keepParent "$app" "$zip"
+# Leave out extended attributes (com.apple.provenance and the like): an
+# unzip that does not merge AppleDouble files would put ._ files inside
+# the bundle and break its signature.
+ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$zip"
 echo "$zip"
 shasum -a 256 "$zip"

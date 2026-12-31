@@ -49,8 +49,8 @@ extracted folder (`./swiftlet-repack`, `./swiftlet`, `./swiftlet-server`) in
 place of `.build/release/...`:
 
 ```bash
-curl -L https://github.com/leonickson1/Swiftlet/releases/download/v0.1.0/swiftlet-v0.1.0-macos-arm64.tar.gz | tar xz
-cd swiftlet-v0.1.0-macos-arm64
+curl -L https://github.com/leonickson1/Swiftlet/releases/download/v0.2.0/swiftlet-v0.2.0-macos-arm64.tar.gz | tar xz
+cd swiftlet-v0.2.0-macos-arm64
 ```
 
 Downloading with `curl` avoids the macOS warning for unnotarized binaries. If
@@ -61,7 +61,7 @@ With Homebrew, `brew install leonickson1/tap/swiftlet` installs the same
 binaries and puts `swiftlet`, `swiftlet-repack` and `swiftlet-server` on your
 PATH, so in step 3 you can drop the `.build/release/` prefix.
 
-The v0.1.0 binaries run as is on macOS 26 or later. On macOS 14 or 15 they
+The prebuilt binaries run as is on macOS 26 or later. On macOS 14 or 15 they
 also need Xcode 26 in `/Applications`, because they link
 `libswiftCompatibilitySpan.dylib`, which macOS only ships from 26 on.
 
