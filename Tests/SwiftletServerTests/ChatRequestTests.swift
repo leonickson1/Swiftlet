@@ -317,6 +317,95 @@ import SwiftletCore
         }
     }
 
+    /// Fields the server cannot honour (`response_format`, `logprobs`,
+    /// `top_logprobs`, `logit_bias`) are refused by name with `unsupported_value`
+    /// — including wrong JSON types and streaming requests — before the prompt
+    /// is rendered or a 200 head goes out.
+    @Test func unsupportedFieldsAreRefusedByName() throws {
+        let cases: [(field: String, valueJSON: String, detail: String)] = [
+            // response_format
+            ("response_format", #"{"type":"json_object"}"#, #"type "json_object""#),
+            ("response_format", #"{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object"}}}"#, #"type "json_schema""#),
+            ("response_format", #"{"type":"text","extra":true}"#, "extra"),
+            ("response_format", #"{"type":"text","extra":null}"#, "extra"),
+            ("response_format", #"{}"#, "{}"),
+            ("response_format", #"{"type":1}"#, "an object"),
+            ("response_format", #""text""#, #""text""#),
+            ("response_format", #"123"#, "123"),
+            ("response_format", #"false"#, "false"),
+            ("response_format", #"[]"#, "[]"),
+            // logprobs
+            ("logprobs", #"true"#, "true"),
+            ("logprobs", #"0"#, "0"),
+            ("logprobs", #"1"#, "1"),
+            ("logprobs", #""false""#, #""false""#),
+            ("logprobs", #"{}"#, "{}"),
+            ("logprobs", #"[]"#, "[]"),
+            // top_logprobs
+            ("top_logprobs", #"1"#, "1"),
+            ("top_logprobs", #"5"#, "5"),
+            ("top_logprobs", #"-1"#, "-1"),
+            ("top_logprobs", #"0.5"#, "0.5"),
+            ("top_logprobs", #"99999999999999999999999"#, "1e+23"),
+            ("top_logprobs", #"false"#, "false"),
+            ("top_logprobs", #"true"#, "true"),
+            ("top_logprobs", #""0""#, #""0""#),
+            ("top_logprobs", #"{}"#, "{}"),
+            ("top_logprobs", #"[]"#, "[]"),
+            // logit_bias
+            ("logit_bias", #"{"123":-100}"#, "1 entry"),
+            ("logit_bias", #"{"123":0,"456":1}"#, "2 entries"),
+            ("logit_bias", #"{"123":"bad"}"#, "1 entry"),
+            ("logit_bias", #"[]"#, "[]"),
+            ("logit_bias", #""{}""#, #""{}""#),
+            ("logit_bias", #"false"#, "false"),
+            ("logit_bias", #"0"#, "0"),
+        ]
+        for (field, valueJSON, detail) in cases {
+            for stream in [false, true] {
+                let request = try decode(
+                    #"{"messages":[],"\#(field)":\#(valueJSON),"stream":\#(stream)}"#)
+                do {
+                    try refuseUnsupportedFields(request)
+                    Issue.record("\(field)=\(valueJSON), stream=\(stream) was admitted")
+                } catch let refusal as RequestRefusal {
+                    #expect(refusal.status == .badRequest)
+                    #expect(refusal.description.hasPrefix(field + " "),
+                            "the refusal must name the field: \(refusal)")
+                    #expect(refusal.description.contains(detail),
+                            "expected \(detail) in \(refusal)")
+                    let payload = try #require(JSONSerialization.jsonObject(
+                        with: jsonData(refusal.payload)) as? [String: Any])
+                    let error = try #require(payload["error"] as? [String: String])
+                    #expect(error["message"] == refusal.description)
+                    #expect(error["type"] == "invalid_request_error")
+                    #expect(error["param"] == field)
+                    #expect(error["code"] == "unsupported_value")
+                }
+            }
+        }
+    }
+
+    /// Absent, null, and explicit no-op values for the unsupported fields are
+    /// admitted without error, both streaming and non-streaming.
+    @Test func noOpUnsupportedFieldsAreAdmitted() throws {
+        for json in [
+            #"{"messages":[]}"#,
+            #"{"messages":[],"response_format":null}"#,
+            #"{"messages":[],"response_format":{"type":"text"}}"#,
+            #"{"messages":[],"logprobs":null}"#,
+            #"{"messages":[],"logprobs":false}"#,
+            #"{"messages":[],"top_logprobs":null}"#,
+            #"{"messages":[],"top_logprobs":0}"#,
+            #"{"messages":[],"logit_bias":null}"#,
+            #"{"messages":[],"logit_bias":{}}"#,
+            #"{"messages":[],"response_format":{"type":"text"},"logprobs":false,"top_logprobs":0,"logit_bias":{},"stream":true}"#,
+            #"{"messages":[],"response_format":null,"logprobs":null,"top_logprobs":null,"logit_bias":null,"stream":true}"#,
+        ] {
+            try refuseUnsupportedFields(decode(json))
+        }
+    }
+
     /// `max_tokens: 0` is refused by the field's name. mlx-lm's server
     /// accepted 0 and let the generator reject it (mlx-lm `bacd9e8`); here it
     /// ran prefill and returned an empty completion. A negative value is
