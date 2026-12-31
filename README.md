@@ -123,10 +123,11 @@ swiftlet chat ~/models/qwen3.6-35b.qpack "What is the capital of Spain?"
 ```
 
 Or chat in the Mac app. [Swiftlet Chat](SwiftletChat/) starts the server with
-the model you pick and keeps your chats on your Mac; the cask installs the
-formula with it, and `brew upgrade` updates both:
+the model you pick and keeps your chats on your Mac. Install the formula first,
+then the app; `brew upgrade` updates both:
 
 ```bash
+brew install leonickson1/tap/swiftlet
 brew install --cask leonickson1/tap/swiftlet-chat
 ```
 
@@ -293,6 +294,7 @@ Swiftlet is a library first:
 4. **A Mac chat app.** [Swiftlet Chat](SwiftletChat/) picks a model folder,
    starts `swiftlet-server` with it, and stops it when you quit. It is a
    modified version of [macai](https://github.com/Renset/macai).
+   `brew install leonickson1/tap/swiftlet`, then
    `brew install --cask leonickson1/tap/swiftlet-chat`
 5. **An iPhone app.** The open-source app
    [leonickson1/localLLM](https://github.com/leonickson1/localLLM) embeds

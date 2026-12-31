@@ -11,11 +11,14 @@ on your Mac, and stops the server when you quit.
 ## Install
 
 ```bash
+brew install leonickson1/tap/swiftlet
 brew install --cask leonickson1/tap/swiftlet-chat
 ```
 
-This installs the app and the `swiftlet` formula it runs. `brew upgrade`
-updates both. Then download a model into `~/models` as in the
+The first line installs the `swiftlet` formula the app runs, the second the
+app. Install them in this order: Homebrew only trusts a tap's formula or cask
+that you name in full, so the cask alone stops at "Refusing to load formula
+leonickson1/tap/swiftlet from untrusted tap". `brew upgrade` updates both. Then download a model into `~/models` as in the
 [quick start](../README.md#quick-start-try-it-on-a-mac); the app finds every
 model folder there.
 
