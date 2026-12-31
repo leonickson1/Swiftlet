@@ -130,52 +130,54 @@ struct ChatRequest: Decodable {
     // Unsupported OpenAI fields: decoded leniently like `seed` so a value this
     // server cannot honour — including one of the wrong type — is refused by
     // its own name rather than silently dropped or rejected as malformed.
-    let response_format: RawJSONValue?
-    let logprobs: RawJSONValue?
-    let top_logprobs: RawJSONValue?
-    let logit_bias: RawJSONValue?
+    let response_format: UnsupportedFieldValue?
+    let logprobs: UnsupportedFieldValue?
+    let top_logprobs: UnsupportedFieldValue?
+    let logit_bias: UnsupportedFieldValue?
 }
 
-/// Any JSON value, decoded leniently so an unsupported request field with an
-/// unexpected type can be refused by its own name rather than failing the
-/// whole body as `malformed_request`.
-enum RawJSONValue: Decodable, Equatable, Sendable {
-    case null
+/// Inspect only the top level and response_format.type. Nested schemas and
+/// bias values cannot affect whether these fields are supported.
+enum UnsupportedFieldValue: Decodable, Sendable {
     case bool(Bool)
     case int(Int64)
-    case double(Double)
-    case string(String)
-    case array([RawJSONValue])
-    case object([String: RawJSONValue])
+    case object(keys: [String], type: String?)
+    case other(String)
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if c.decodeNil() {
-            self = .null
-        } else if let b = try? c.decode(Bool.self) {
+        if let b = try? c.decode(Bool.self) {
             self = .bool(b)
         } else if let i = try? c.decode(Int64.self) {
             self = .int(i)
         } else if let d = try? c.decode(Double.self) {
-            self = .double(d)
+            self = .other(String(d))
         } else if let s = try? c.decode(String.self) {
-            self = .string(s)
-        } else if let a = try? c.decode([RawJSONValue].self) {
-            self = .array(a)
+            self = .other("\"\(s)\"")
+        } else if let array = try? decoder.unkeyedContainer() {
+            self = .other(array.isAtEnd ? "[]" : "an array")
+        } else if let object = try? decoder.container(keyedBy: Key.self) {
+            let type = try? object.decode(String.self, forKey: Key(stringValue: "type"))
+            self = .object(keys: object.allKeys.map(\.stringValue), type: type)
         } else {
-            self = .object(try c.decode([String: RawJSONValue].self))
+            // JSON numbers can exceed Double's range. Still refuse by field name.
+            self = .other("an out-of-range number")
         }
     }
 
     var summary: String {
         switch self {
-        case .null: return "null"
-        case .bool(let b): return "\(b)"
-        case .int(let i): return "\(i)"
-        case .double(let d): return "\(d)"
-        case .string(let s): return "\"\(s)\""
-        case .array(let a): return a.isEmpty ? "[]" : "an array"
-        case .object(let o): return o.isEmpty ? "{}" : "an object"
+        case .bool(let b): return String(b)
+        case .int(let i): return String(i)
+        case .object(let keys, _): return keys.isEmpty ? "{}" : "an object"
+        case .other(let description): return description
         }
     }
 }
@@ -523,17 +525,17 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 /// streaming 200 head goes on the wire.
 @Sendable func refuseUnsupportedFields(_ request: ChatRequest) throws {
     switch request.response_format {
-    case nil, .null:
+    case nil:
         break
-    case .object(let object) where object == ["type": .string("text")]:
+    case .object(["type"], "text"):
         break
-    case .object(let object):
+    case .object(let keys, let type):
         let got: String
-        if object.isEmpty {
+        if keys.isEmpty {
             got = "{}"
-        } else if case .string(let type) = object["type"] {
+        } else if let type {
             if type == "text" {
-                let extra = object.keys.filter { $0 != "type" }.sorted().joined(separator: ", ")
+                let extra = keys.filter { $0 != "type" }.sorted().joined(separator: ", ")
                 got = "{\"type\": \"text\"} with extra keys (\(extra))"
             } else {
                 got = "type \"\(type)\""
@@ -553,7 +555,7 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     }
 
     switch request.logprobs {
-    case nil, .null, .bool(false):
+    case nil, .bool(false):
         break
     case .some(let value):
         throw RequestRefusal(
@@ -563,7 +565,7 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     }
 
     switch request.top_logprobs {
-    case nil, .null, .int(0):
+    case nil, .int(0):
         break
     case .some(let value):
         throw RequestRefusal(
@@ -573,12 +575,12 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     }
 
     switch request.logit_bias {
-    case nil, .null:
+    case nil:
         break
-    case .object(let object) where object.isEmpty:
+    case .object([], _):
         break
-    case .object(let object):
-        let entries = object.count == 1 ? "1 entry" : "\(object.count) entries"
+    case .object(let keys, _):
+        let entries = keys.count == 1 ? "1 entry" : "\(keys.count) entries"
         throw RequestRefusal(
             status: .badRequest,
             description: "logit_bias must be {}, got an object with \(entries)",

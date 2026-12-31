@@ -342,6 +342,8 @@ import SwiftletCore
             ("logprobs", #"{}"#, "{}"),
             ("logprobs", #"[]"#, "[]"),
             // top_logprobs
+            ("top_logprobs", "1e400", "out-of-range"),
+            ("logit_bias", #"{"123":1e400}"#, "1 entry"),
             ("top_logprobs", #"1"#, "1"),
             ("top_logprobs", #"5"#, "5"),
             ("top_logprobs", #"-1"#, "-1"),
