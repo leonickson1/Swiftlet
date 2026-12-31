@@ -10,3 +10,4 @@ DerivedData/
 .install-progress.json
 WORKING-NOTES.md
 __pycache__/
+dist/

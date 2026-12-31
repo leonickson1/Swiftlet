@@ -109,7 +109,7 @@ like large models but recall facts like small ones.
 ## Quick start: try it on a Mac
 
 Prebuilt binaries for Apple Silicon, no Xcode needed on macOS 26 or later. On
-macOS 14 or 15, the v0.1.0 binaries also need Xcode 26 installed, because they
+macOS 14 or 15, the prebuilt binaries also need Xcode 26 installed, because they
 link a Swift library that macOS only ships from 26 on. With Homebrew:
 
 ```bash
@@ -137,8 +137,8 @@ brew install --cask leonickson1/tap/swiftlet-chat
 Or without Homebrew:
 
 ```bash
-curl -L https://github.com/leonickson1/Swiftlet/releases/download/v0.1.0/swiftlet-v0.1.0-macos-arm64.tar.gz | tar xz
-cd swiftlet-v0.1.0-macos-arm64
+curl -L https://github.com/leonickson1/Swiftlet/releases/download/v0.2.0/swiftlet-v0.2.0-macos-arm64.tar.gz | tar xz
+cd swiftlet-v0.2.0-macos-arm64
 
 # Download the 35B container (18 GB) from the R2 mirror (fast and consistent;
 # Hugging Face throttles anonymous downloads harder the longer they run):
