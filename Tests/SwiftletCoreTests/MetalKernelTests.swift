@@ -285,7 +285,8 @@ struct MetalKernelTests {
     /// half a group, tail tokens, more than one block of tokens, every scale
     /// and plain dtype, and both widths. Nothing outside the slots' own rows
     /// may be written.
-    @Test func gemvBlocksMatchPerTokenToRounding() throws {
+    @Test(.enabled(if: MetalSupport.hasSimdgroupMatrices, "GPU without SIMD-group matrices"))
+    func gemvBlocksMatchPerTokenToRounding() throws {
         let engine = try MetalEngine()
         engine.gemvBlocks = true
         engine.gemvBlockMinSlots = 2
@@ -365,7 +366,10 @@ struct MetalKernelTests {
         }
         let wide = Self.quantizedLinear(engine, bits: 4, pad: 0, outDim: 64, inDim: 256)
         #expect(try kernel(wide, blocks: false).hasPrefix("gemv_affine_fast_tile"))
-        #expect(try kernel(wide, blocks: true).hasPrefix("gemm_block"))
+        // Without SIMD-group matrices the block kernels do not exist and the
+        // tiles keep the dispatch.
+        #expect(try kernel(wide, blocks: true).hasPrefix(
+            engine.simdgroupMatrixSupported ? "gemm_block" : "gemv_affine_fast_tile"))
         engine.gemvBlockMinSlots = 9
         #expect(try kernel(wide, blocks: true).hasPrefix("gemv_affine_fast_tile"), "8 slots, under the minimum")
         engine.gemvBlockMinSlots = 5
@@ -396,7 +400,10 @@ struct MetalKernelTests {
         let bare = try engine.device.makeLibrary(
             source: MetalEngine.kernelSource(), options: MTLCompileOptions())
         let missing = Set(engine.library.functionNames).subtracting(bare.functionNames)
-        #expect(missing == ["gemm_block_q4", "gemm_block_q8", "gemm_block_plain"])
+        // A GPU without SIMD-group matrices compiled the engine's library
+        // without the macro too, so nothing is missing there.
+        #expect(missing == (engine.simdgroupMatrixSupported
+            ? ["gemm_block_q4", "gemm_block_q8", "gemm_block_plain"] : []))
         #expect(bare.makeFunction(name: "gemv_affine_batch") != nil)
     }
 
@@ -408,7 +415,8 @@ struct MetalKernelTests {
     /// KERNEL takes a dispatch still depends on the slot count: under
     /// gemvBlockMinSlots the exact kernels run, so with the switch on a
     /// split can move a dispatch between the two roundings.)
-    @Test func gemvBlockRowIndependentOfCompanionsAndPosition() throws {
+    @Test(.enabled(if: MetalSupport.hasSimdgroupMatrices, "GPU without SIMD-group matrices"))
+    func gemvBlockRowIndependentOfCompanionsAndPosition() throws {
         let engine = try MetalEngine()
         engine.gemvBlocks = true
         engine.gemvBlockMinSlots = 2

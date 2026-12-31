@@ -19,4 +19,12 @@ enum MetalSupport {
         else { return false }
         return (try? MetalEngine()) != nil
     }()
+
+    /// True when the GPU has SIMD-group matrices (Apple7 family: M1 and
+    /// later). GitHub's virtual Macs expose a Metal GPU without them, so the
+    /// engine leaves the gemm_block kernels out and keeps the tile kernels,
+    /// as it does on A12 and A13. Tests that check the block kernels
+    /// themselves carry `.enabled(if: MetalSupport.hasSimdgroupMatrices, ...)`.
+    static let hasSimdgroupMatrices: Bool =
+        MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false
 }

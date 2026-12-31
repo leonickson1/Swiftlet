@@ -682,6 +682,7 @@ import Testing
     /// the raw fixtures' weights sit at odd file offsets.
     @Test(
         .enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"),
+        .enabled(if: MetalSupport.hasSimdgroupMatrices, "GPU without SIMD-group matrices"),
         arguments: ["tiny-model-q4", "tiny-model-q35", "tiny-model-qwen4"]
     )
     func blockKernelsMatchTokenMajorToRounding(modelName: String) throws {
