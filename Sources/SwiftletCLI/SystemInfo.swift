@@ -4,7 +4,7 @@ import Metal
 import SwiftletCore
 
 /// The machine details requested by the benchmark thread. No paths or host names.
-struct SystemInfo {
+struct SystemInfo: Equatable, Sendable {
     let model: String?
     let chip: String?
     let gpu: String?
@@ -22,6 +22,10 @@ struct SystemInfo {
         Free disk: \(freeDisk.map(gib) ?? "unknown")
         Swiftlet version: \(version)
         """
+    }
+
+    func jsonReport() throws -> String {
+        try encodeCLIJSON(self)
     }
 
     static func current(modelsDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
