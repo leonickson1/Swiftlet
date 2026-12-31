@@ -19,7 +19,8 @@ There are five ways to use it once it is built:
    speaks the OpenAI API can point at.
 3. As a Swift package inside your own macOS or iOS app.
 4. The Mac chat app, [Swiftlet Chat](SwiftletChat/), which runs the server for
-   you (`brew install --cask leonickson1/tap/swiftlet-chat`).
+   you (`brew install leonickson1/tap/swiftlet`, then
+   `brew install --cask leonickson1/tap/swiftlet-chat`).
 5. On iPhone, by building the open-source app
    [leonickson1/localLLM](https://github.com/leonickson1/localLLM) yourself.
 
