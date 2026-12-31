@@ -31,6 +31,28 @@ class CommandFailures(unittest.TestCase):
                         self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr.count(diagnostic), 1, result.stderr)
 
+    def test_chat_piped_input_matches_direct_prompt(self):
+        model = Path(__file__).resolve().parents[1] / "fixtures/tiny-model"
+        command = [str(BIN_DIR / "swiftlet"), "chat", str(model), "--greedy", "--max-new", "8"]
+
+        def chat(turns, stdin):
+            result = subprocess.run(
+                [*command, *turns], input=stdin, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        for turns, stdin, expected in [
+            ([], "What is the capital of France?\n", ["What is the capital of France?"]),
+            (["Summarize"], "  café\n", ["Summarize\n\n  café"]),
+            (["First", "Review"], "+added\n", ["First", "Review\n\n+added"]),
+            ([], "", ["What is the capital of Spain?"]),
+        ]:
+            with self.subTest(turns=turns, stdin=stdin):
+                output = chat(turns, stdin)
+                self.assertIn(f">>> {expected[-1]}\n", output)
+                self.assertEqual(output, chat(expected, ""))
+
     def test_help_stays_on_stdout(self):
         for executable in ("swiftlet", "swiftlet-repack"):
             with self.subTest(executable=executable):
