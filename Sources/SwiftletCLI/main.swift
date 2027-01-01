@@ -506,6 +506,12 @@ func runChat(modelDir: String, turns: [String], maxNew: Int, cacheGB: Double, gr
     }
 }
 
+func readPipedStdin() throws -> String? {
+    guard isatty(STDIN_FILENO) == 0 else { return nil }
+    let data = try FileHandle.standardInput.readToEnd() ?? Data()
+    return try decodeChatStdin(data)
+}
+
 func flagValue(_ args: [String], _ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     return args[i + 1]
@@ -591,12 +597,16 @@ case "generate" where args.count >= 3:
     }
 case "chat" where args.count >= 3:
     do {
-        let turns = try parseChatTurns(args.dropFirst(3))
+        let parsedTurns = try parseChatTurns(args.dropFirst(3))
+        let maxNew = numericFlag("--max-new", default: 256, in: 1...Int.max)
+        let cacheGB = numericFlag("--cache-gb", default: 8, in: cacheGBRange)
+        let pipedStdin = try readPipedStdin()
+        let turns = buildChatTurns(parsedTurns, stdin: pipedStdin)
         try await runChat(
             modelDir: args[2],
-            turns: turns.isEmpty ? ["What is the capital of Spain?"] : turns,
-            maxNew: numericFlag("--max-new", default: 256, in: 1...Int.max),
-            cacheGB: numericFlag("--cache-gb", default: 8, in: cacheGBRange),
+            turns: turns,
+            maxNew: maxNew,
+            cacheGB: cacheGB,
             greedy: args.contains("--greedy"),
             system: flagValue(args, "--system")
         )
@@ -604,7 +614,7 @@ case "chat" where args.count >= 3:
         FileHandle.standardError.write(Data("\(error)\n".utf8))
         exit(2)
     } catch {
-        FileHandle.standardError.write(Data("chat failed: \(error)\n".utf8))
+        FileHandle.standardError.write(Data("chat failed: \(StartupFailure.describe(error))\n".utf8))
         exit(1)
     }
 default:
@@ -617,6 +627,7 @@ default:
         "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
         "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
         "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
+        "                piped stdin becomes the prompt, or is appended to the last turn",
         "",
         "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
         "  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)",
