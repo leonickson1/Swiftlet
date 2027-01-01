@@ -142,31 +142,18 @@ private func gpuTimingSummary(
         : "n/a/\(untimed)cb"
 }
 
-func runInfo(_ modelKey: String) throws {
-    let cfg: ArchConfig
-    var isDirectory: ObjCBool = false
-    if FileManager.default.fileExists(atPath: modelKey, isDirectory: &isDirectory), isDirectory.boolValue {
-        let dir = URL(fileURLWithPath: modelKey, isDirectory: true)
-        let q = try QwenConfig(url: dir.appendingPathComponent("config.json"))
-        cfg = try ArchConfig(qwenConfig: q, name: dir.lastPathComponent, repackSource: modelKey)
-    } else if let preset = ArchConfig.known[modelKey] {
-        cfg = preset
-    } else {
-        print("unknown model \(modelKey); known: \(ArchConfig.known.keys.sorted().joined(separator: ", "))")
+func runInfo(_ modelKey: String, json: Bool = false) throws {
+    guard let cfg = try ModelInfo.resolve(modelKey) else {
+        let message = "unknown model \(modelKey); known: \(ArchConfig.known.keys.sorted().joined(separator: ", "))"
+        if json {
+            FileHandle.standardError.write(Data("\(message)\n".utf8))
+        } else {
+            print(message)
+        }
         exit(1)
     }
-    print("\(cfg.name)  [\(cfg.family.rawValue)]")
-    print("  layers: \(cfg.layerCount) (\(cfg.linearLayerCount) DeltaNet + \(cfg.fullAttentionLayerCount) GQA), hidden \(cfg.hiddenSize), vocab \(cfg.vocabSize)")
-    print("  experts: \(cfg.expertCount) x \(cfg.layerCount) layers = \(cfg.routedExpertTotal) blobs, top-\(cfg.expertTopK) + 1 shared")
-    print("  expert blob (int4 g64): \(mib(cfg.expertBlobBytesInt4G64)) -> layer file ~\(gib(cfg.expertBlobBytesInt4G64 * cfg.expertCount))")
-    print("  expert pool on SSD: ~\(gib(cfg.expertBlobBytesInt4G64 * cfg.routedExpertTotal))")
-    if let table = cfg.ngramBudgetInt4G64 {
-        print("  n-gram table on SSD: ~\(gib(table.bytes)), \(table.rowsPerToken) rows per token")
-    }
-    print("  cold IO per token: \(cfg.routedFetchesPerToken) fetches, ~\(mib(cfg.expertBlobBytesInt4G64 * cfg.routedFetchesPerToken))")
-    print("  KV per token (fp16, GQA layers only): \(cfg.kvBytesPerToken) B; 8K ctx = \(mib(cfg.kvBytesPerToken * 8192))")
-    print("  DeltaNet fixed state: \(mib(cfg.deltaNetStateBytes))")
-    print("  repack source: \(cfg.repackSource)")
+    let info = ModelInfo(config: cfg)
+    print(json ? try info.jsonReport() : info.report)
 }
 
 /// Teacher-forcing comparison of the CPU reference against an mlx-generated
@@ -535,7 +522,13 @@ switch command {
 case "--version":
     print("swiftlet \(SwiftletVersion.string)")
 case "info" where args.count >= 3:
-    do { try runInfo(args[2]) } catch {
+    do {
+        let options = try parseInfoArguments(args.dropFirst(2))
+        try runInfo(options.modelKey, json: options.json)
+    } catch let error as ReportArgumentError {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    } catch {
         FileHandle.standardError.write(Data("info failed: \(error)\n".utf8))
         exit(1)
     }
@@ -545,7 +538,17 @@ case "verify" where args.count >= 4:
         exit(1)
     }
 case "sysinfo":
-    print(SystemInfo.current().report)
+    do {
+        let options = try parseSysinfoArguments(args.dropFirst(2))
+        let info = SystemInfo.current()
+        print(options.json ? try info.jsonReport() : info.report)
+    } catch let error as ReportArgumentError {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    } catch {
+        FileHandle.standardError.write(Data("sysinfo failed: \(error)\n".utf8))
+        exit(1)
+    }
 case "dump-tensor" where args.count >= 5:
     // Debug: write the dequantized f32 weights of a module to a safetensors
     // file (swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>).
@@ -620,15 +623,16 @@ case "chat" where args.count >= 3:
 default:
     let usage = [
         "usage:",
-        "  swiftlet info <model|model-dir>  model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
+        "  swiftlet info <model|model-dir> [--json]  model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
         "  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture",
-        "  swiftlet sysinfo                 machine details for benchmark reports",
+        "  swiftlet sysinfo [--json]        machine details for benchmark reports",
         "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",
         "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
         "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
         "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
         "                piped stdin becomes the prompt, or is appended to the last turn",
         "",
+        "  --json      for info and sysinfo: print one JSON object (snake_case keys, sizes in bytes)",
         "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
         "  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)",
         "  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step",
