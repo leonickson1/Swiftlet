@@ -296,7 +296,8 @@ Swiftlet is a library first:
    line naming it: 3 `container` (directory missing, incomplete or damaged),
    4 `config` (`config.json` refused by name), 5 `resource` (cache budget,
    KV allocation or port), 6 `backend` (no Metal device, kernels); 2 is a
-   usage error.
+   usage error. See the [server reference](docs/server.md) for request
+   fields, streaming, tool calls and client examples.
 4. **A Mac chat app.** [Swiftlet Chat](SwiftletChat/) picks a model folder,
    starts `swiftlet-server` with it, and stops it when you quit. It is a
    modified version of [macai](https://github.com/Renset/macai).
