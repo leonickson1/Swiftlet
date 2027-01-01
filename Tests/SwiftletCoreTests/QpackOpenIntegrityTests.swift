@@ -47,6 +47,36 @@ import Testing
         #expect(reader.layout.layerCount == layout.layerCount)
     }
 
+    @Test(arguments: [0, 2])
+    func unsupportedVersionIsRefusedBeforeOpeningOrInstalling(_ version: Int) throws {
+        let source = try Self.repackedTiny()
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("version-\(UUID().uuidString).qpack")
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: out)
+        }
+        let url = source.appendingPathComponent("manifest.json")
+        var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        manifest["version"] = version
+        try JSONSerialization.data(withJSONObject: manifest).write(to: url)
+
+        let installer = StreamingInstaller(source: .localDirectory(source), outputDir: out)
+        installer.log = { _ in }
+        let installError = #expect(throws: Qpack.Error.self) { try installer.install() }
+        #expect(!FileManager.default.fileExists(atPath: out.path))
+
+        // The version must win even when a listed file is missing.
+        try FileManager.default.removeItem(at: source.appendingPathComponent("model.safetensors"))
+        let openError = #expect(throws: Qpack.Error.self) { _ = try Qpack.verify(containerDir: source) }
+        for case let error? in [openError, installError] {
+            let message = error.description
+            #expect(message.contains("version \(version)"))
+            #expect(message.contains("version \(Qpack.manifestVersion)"))
+            #expect(message.lowercased().contains("upgrade swiftlet"))
+        }
+    }
+
     /// The case that used to pass open and fail mid-generation.
     @Test func truncatedLayerFileIsRefusedAtOpen() throws {
         let out = try Self.repackedTiny()

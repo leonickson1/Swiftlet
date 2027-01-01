@@ -161,6 +161,7 @@ public final class StreamingInstaller {
         if let mData = try source.smallFile("manifest.json"),
            let manifest = try? JSONDecoder().decode(Qpack.Manifest.self, from: mData),
            manifest.magic == "QPACK" {
+            try manifest.checkVersion()
             log("packed container repo detected — direct download")
             try claimOutputDirectory(for: manifest.files)
             // SHA-256 of every file, published next to the container as
