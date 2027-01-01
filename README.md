@@ -197,6 +197,10 @@ swift build -c release
 .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack \
   "What is the capital of Spain?" "And what about France?"
 git diff | .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack "Review this diff"
+# With no turns in a terminal it chats interactively. /reset starts over and
+# keeps --system, /exit or Ctrl-D quits, Ctrl-C stops the answer being written
+# (at the empty prompt it quits):
+.build/release/swiftlet chat ~/models/qwen3.6-35b.qpack
 
 # One-shot generation with stats:
 .build/release/swiftlet generate ~/models/qwen3.6-35b.qpack \

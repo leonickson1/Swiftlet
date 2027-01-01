@@ -467,18 +467,21 @@ func lookaheadSummary(_ metal: QwenMetalModel) -> String? {
 
 /// Multi-turn chat through SwiftletSession — the exact code path the app
 /// uses (template + no-think prompt, conversation cache, sampling).
-func runChat(modelDir: String, turns: [String], maxNew: Int, cacheGB: Double, greedy: Bool, system: String?) async throws {
+/// `interactive` reads the turns from the terminal instead of `turns`.
+func runChat(modelDir: String, turns: [String], interactive: Bool, maxNew: Int, cacheGB: Double, greedy: Bool, system: String?) async throws {
     let session = try await SwiftletSession(
         modelDir: URL(fileURLWithPath: modelDir), cacheBudgetGB: cacheGB)
     var messages: [[String: String]] = []
     if let system { messages.append(["role": "system", "content": system]) }
     let options = greedy ? SwiftletSession.GenerationOptions.greedy
                          : SwiftletSession.GenerationOptions()
-    for turn in turns {
-        messages.append(["role": "user", "content": turn])
-        print("\n>>> \(turn)")
+
+    /// Stream the answer to the last message and return its text.
+    func answer(cancellation: GenerationCancellation? = nil) async throws -> String {
         var reply = ""
-        for try await delta in session.streamChat(messages: messages, maxNew: maxNew, options: options) {
+        for try await delta in session.streamChat(
+            messages: messages, maxNew: maxNew, options: options, cancellation: cancellation
+        ) {
             print(delta, terminator: "")
             fflush(stdout)
             reply += delta
@@ -489,7 +492,53 @@ func runChat(modelDir: String, turns: [String], maxNew: Int, cacheGB: Double, gr
             format: "[turn] prefill %d tok, ttft %.1fs, %d generated @ %.2f tok/s\n",
             m.promptTokens, m.timeToFirstToken, m.generatedTokens, m.tokensPerSecond
         ).utf8))
-        messages.append(["role": "assistant", "content": reply])
+        return reply
+    }
+
+    guard interactive else {
+        for turn in turns {
+            messages.append(["role": "user", "content": turn])
+            print("\n>>> \(turn)")
+            let reply = try await answer()
+            messages.append(["role": "assistant", "content": reply])
+        }
+        return
+    }
+
+    while true {
+        print("\n>>> ", terminator: "")
+        fflush(stdout)
+        switch handleChatLine(readLine(), messages: &messages) {
+        case .exit:
+            return
+        case .ignore:
+            continue
+        case .answer:
+            break
+        }
+        // Ctrl-C stops the answer while it streams; at the prompt it keeps
+        // its default action and ends the process.
+        let cancellation = GenerationCancellation()
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        interrupt.setEventHandler { @Sendable in cancellation.cancel() }
+        interrupt.resume()
+        defer {
+            interrupt.cancel()
+            signal(SIGINT, SIG_DFL)
+        }
+        do {
+            let reply = try await answer(cancellation: cancellation)
+            if cancellation.isCancelled && reply.isEmpty {
+                messages.removeLast()
+            } else {
+                messages.append(["role": "assistant", "content": reply])
+            }
+        } catch {
+            // A turn that does not fit the context must not end the session.
+            messages.removeLast()
+            FileHandle.standardError.write(Data("chat failed: \(StartupFailure.describe(error))\n".utf8))
+        }
     }
 }
 
@@ -603,11 +652,13 @@ case "chat" where args.count >= 3:
         let parsedTurns = try parseChatTurns(args.dropFirst(3))
         let maxNew = numericFlag("--max-new", default: 256, in: 1...Int.max)
         let cacheGB = numericFlag("--cache-gb", default: 8, in: cacheGBRange)
+        let interactive = parsedTurns.isEmpty && isatty(STDIN_FILENO) != 0
         let pipedStdin = try readPipedStdin()
         let turns = buildChatTurns(parsedTurns, stdin: pipedStdin)
         try await runChat(
             modelDir: args[2],
             turns: turns,
+            interactive: interactive,
             maxNew: maxNew,
             cacheGB: cacheGB,
             greedy: args.contains("--greedy"),
@@ -631,6 +682,7 @@ default:
         "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
         "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
         "                piped stdin becomes the prompt, or is appended to the last turn",
+        "                no turns in a terminal: interactive chat (/reset, /exit or Ctrl-D; Ctrl-C stops an answer)",
         "",
         "  --json      for info and sysinfo: print one JSON object (snake_case keys, sizes in bytes)",
         "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
