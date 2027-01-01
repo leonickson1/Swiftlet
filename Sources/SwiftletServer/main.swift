@@ -765,8 +765,8 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 
 @Sendable func openAIFinishReason(_ reason: GenerationFinishReason?) -> String? {
     switch reason {
-    // A cancelled answer only reaches a client when the server shuts down:
-    // it was cut short, as with `max_tokens`.
+    // A cancelled answer reaches a client only when the server shuts down or
+    // the cache is flushed: it was cut short, as with `max_tokens`.
     case .length, .cancelled: return "length"
     case .stop: return "stop"
     case nil: return nil
@@ -803,13 +803,25 @@ final class HTTPHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
+    private let session: SwiftletSession
+    private let modelName: String
+    private let generationQueue: DispatchQueue
+    private let generationOwner: ConnectionGenerationOwner
+
+    init(session: SwiftletSession, modelName: String, generationQueue: DispatchQueue,
+         shutdown: ServerShutdown) {
+        self.session = session
+        self.modelName = modelName
+        self.generationQueue = generationQueue
+        generationOwner = ConnectionGenerationOwner(shutdown: shutdown)
+    }
+
     private var requestHead: HTTPRequestHead?
     private var body = ByteBuffer()
     /// Set once a request has been refused from its head or its body size:
     /// the rest of that request's parts are dropped, the refusal is on the
     /// wire and the connection closes behind it.
     private var refused = false
-    private let generationOwner = ConnectionGenerationOwner(shutdown: serverShutdown)
 
     func channelInactive(context: ChannelHandlerContext) {
         generationOwner.cancelAll()
@@ -870,6 +882,23 @@ final class HTTPHandler: ChannelInboundHandler {
             ]))
         case (.POST, "/v1/chat/completions"):
             handleChat(context: context, body: body)
+        case (.POST, "/v1/cache/flush"):
+            // The server generation queue waits for the entire reply. Reset
+            // from another worker so it can cancel that reply at a safe
+            // boundary, without blocking NIO's event loop. Acknowledge only
+            // after the session has discarded its conversation state.
+            let reset = context.eventLoop.makePromise(of: Void.self)
+            let response = NIOLoopBound((self, context), eventLoop: context.eventLoop)
+            let session = self.session
+            DispatchQueue.global(qos: .userInitiated).async {
+                session.resetConversation()
+                reset.succeed(())
+            }
+            reset.futureResult.whenSuccess {
+                let (handler, context) = response.value
+                handler.respondJSON(context, status: .ok,
+                                    data: jsonData(["status": "ok", "flushed": true]))
+            }
         default:
             respondError(context, RequestRefusal(
                 status: .notFound, description: "not found", code: "not_found"))
@@ -902,6 +931,8 @@ final class HTTPHandler: ChannelInboundHandler {
         let channel = context.channel
         let cancellation = GenerationCancellation()
         let owner = generationOwner
+        let session = self.session
+        let modelName = self.modelName
         guard owner.register(id: id, cancellation: cancellation) else {
             respondError(context, RequestRefusal(
                 status: .serviceUnavailable, description: "server is shutting down",
@@ -995,7 +1026,8 @@ final class HTTPHandler: ChannelInboundHandler {
             // behind another generation. Do not even construct a stream in
             // that case: prompt preparation and prefill must never start.
             // Cancelled with the channel still open is a shutdown: streamChat
-            // ends at once and the client gets its (empty) final response.
+            // ends at once and the client gets its (empty) final response. A
+            // flush cancels only the generation that is already running.
             guard channel.isActive else {
                 eventLoop.execute { owner.finish(id: id) }
                 return
@@ -1010,10 +1042,10 @@ final class HTTPHandler: ChannelInboundHandler {
                         for part in parts {
                             switch part {
                             case .text(let text):
-                                writeSSE(completionPayload(id: id, text: nil, delta: text, finish: nil))
+                                writeSSE(completionPayload(id: id, text: nil, delta: text, finish: nil, model: modelName))
                             case .call(let call, let index):
                                 writeSSE(completionPayload(id: id, text: nil, delta: "", finish: nil,
-                                                           calls: [call], firstIndex: index))
+                                                           calls: [call], firstIndex: index, model: modelName))
                             }
                         }
                     }
@@ -1051,7 +1083,7 @@ final class HTTPHandler: ChannelInboundHandler {
                             // (strict clients then wait for it forever).
                             let finish = jsonData(completionPayload(
                                 id: id, text: nil, delta: "", finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens)))
+                                usage: (m.promptTokens, m.generatedTokens), model: modelName))
                             let tail = "data: " + (String(data: finish, encoding: .utf8) ?? "{}")
                                 + "\n\ndata: [DONE]\n\n"
                             var buf = channel.allocator.buffer(capacity: tail.utf8.count)
@@ -1066,7 +1098,7 @@ final class HTTPHandler: ChannelInboundHandler {
                         } else {
                             let data = jsonData(completionPayload(
                                 id: id, text: fullText, delta: nil, finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens), calls: calls))
+                                usage: (m.promptTokens, m.generatedTokens), calls: calls, model: modelName))
                             var head = HTTPResponseHead(version: .http1_1, status: .ok)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))
@@ -1162,7 +1194,9 @@ let bootstrap = ServerBootstrap(group: group)
     .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
     .childChannelInitializer { channel in
         channel.pipeline.configureHTTPServerPipeline().flatMap {
-            channel.pipeline.addHandler(HTTPHandler())
+            channel.pipeline.addHandler(HTTPHandler(
+                session: session, modelName: modelName, generationQueue: generationQueue,
+                shutdown: serverShutdown))
         }
     }
 
