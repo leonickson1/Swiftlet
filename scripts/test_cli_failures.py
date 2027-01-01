@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for CLI diagnostics. Run after `swift build`."""
 import argparse
+import codecs
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import select
 import signal
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 
@@ -22,6 +24,7 @@ class TerminalChat:
     def __init__(self, *flags):
         self.flags = flags
         self.output = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.seen = 0
 
     def __enter__(self):
@@ -29,6 +32,9 @@ class TerminalChat:
         self.process = subprocess.Popen(
             [str(BIN_DIR / "swiftlet"), "chat", str(TINY_MODEL), "--greedy", *self.flags],
             stdin=child, stdout=child, stderr=child,
+            # libedit passes a signal on to the whole process group.
+            start_new_session=True,
+            env={**os.environ, "LC_ALL": "C"},
         )
         os.close(child)
         return self
@@ -42,13 +48,23 @@ class TerminalChat:
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out; output so far: {self.output[-2000:]!r}")
         if select.select([self.terminal], [], [], 0.1)[0]:
-            self.output += os.read(self.terminal, 4096).decode(errors="replace")
+            self.output += self.decoder.decode(os.read(self.terminal, 4096))
 
     def expect(self, text):
         deadline = time.monotonic() + 30
         while (found := self.output.find(text, self.seen)) < 0:
             self.read(deadline)
         self.seen = found + len(text)
+
+    def editing(self):
+        """Whether libedit has the terminal, rather than its normal line mode."""
+        return not termios.tcgetattr(self.terminal)[3] & termios.ICANON
+
+    def expect_prompt(self):
+        self.expect(">>> ")
+        deadline = time.monotonic() + 30
+        while not self.editing():
+            self.read(deadline)
 
     def expect_more(self):
         """Wait until the reply has started to stream."""
@@ -65,7 +81,7 @@ class TerminalChat:
         while self.process.poll() is None:
             if select.select([self.terminal], [], [], 0.1)[0]:
                 try:
-                    self.output += os.read(self.terminal, 4096).decode(errors="replace")
+                    self.output += self.decoder.decode(os.read(self.terminal, 4096))
                 except OSError:
                     break
             if time.monotonic() > deadline:
@@ -144,6 +160,32 @@ class CommandFailures(unittest.TestCase):
             self.assertNotIn("capital of Spain", chat.output)
             self.assertEqual(chat.output.count("[turn] prefill"), 2)
 
+    def test_chat_terminal_up_arrow_recalls_the_last_turn(self):
+        with TerminalChat("--max-new", "8") as chat:
+            chat.expect_prompt()
+            # The backspace has to remove a character, not one of its bytes.
+            chat.send("naïve caféé\x7f\n")
+            chat.expect("[turn] prefill")
+            chat.expect_prompt()
+            chat.send("\x1b[A\n")
+            chat.expect("naïve café\r\n")
+            chat.expect("[turn] prefill")
+            chat.expect_prompt()
+            chat.send("/exit\n")
+            self.assertEqual(chat.wait(), 0)
+
+    def test_chat_terminal_quoted_block_is_one_turn(self):
+        with TerminalChat("--max-new", "8") as chat:
+            chat.expect_prompt()
+            chat.send('"""\nfirst line\n    """\n/usr/bi\tsecond line\n"""\n')
+            chat.expect("second line")
+            chat.expect("[turn] prefill")
+            chat.expect_prompt()
+            chat.send("/exit\n")
+            self.assertEqual(chat.wait(), 0)
+            self.assertEqual(chat.output.count("[turn] prefill"), 1)
+            self.assertNotIn("/usr/bin", chat.output)  # Tab must not complete.
+
     def test_chat_terminal_end_of_input_exits_cleanly(self):
         with TerminalChat() as chat:
             chat.expect(">>> ")
@@ -152,16 +194,24 @@ class CommandFailures(unittest.TestCase):
 
     def test_chat_terminal_interrupt(self):
         with TerminalChat("--max-new", "100000") as chat:
-            chat.expect(">>> ")
+            chat.expect_prompt()
             for _ in range(2):
                 chat.send("hi\n")
                 chat.expect("hi\r\n")
                 chat.expect_more()
                 chat.process.send_signal(signal.SIGINT)
                 chat.expect("stop: cancelled")
-                chat.expect(">>> ")
+                chat.expect_prompt()
             chat.process.send_signal(signal.SIGINT)
             self.assertEqual(chat.wait(), -signal.SIGINT)
+            self.assertFalse(chat.editing())
+
+    def test_chat_terminal_interrupt_at_the_first_prompt(self):
+        with TerminalChat() as chat:
+            chat.expect_prompt()
+            chat.process.send_signal(signal.SIGINT)
+            self.assertEqual(chat.wait(), -signal.SIGINT)
+            self.assertFalse(chat.editing())
 
     def test_help_stays_on_stdout(self):
         for executable in ("swiftlet", "swiftlet-repack"):

@@ -505,10 +505,10 @@ func runChat(modelDir: String, turns: [String], interactive: Bool, maxNew: Int, 
         return
     }
 
+    let editor = await LineEditor()
     while true {
-        print("\n>>> ", terminator: "")
-        fflush(stdout)
-        switch handleChatLine(readLine(), messages: &messages) {
+        print("")
+        switch handleChatLine(await editor.readTurn(), messages: &messages) {
         case .exit:
             return
         case .ignore:
@@ -682,7 +682,8 @@ default:
         "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
         "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
         "                piped stdin becomes the prompt, or is appended to the last turn",
-        "                no turns in a terminal: interactive chat (/reset, /exit or Ctrl-D; Ctrl-C stops an answer)",
+        "                no turns in a terminal: interactive chat (/reset, /exit or Ctrl-D; Ctrl-C stops an answer;",
+        "                \"\"\" on its own line starts and ends a multi-line turn)",
         "",
         "  --json      for info and sysinfo: print one JSON object (snake_case keys, sizes in bytes)",
         "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",

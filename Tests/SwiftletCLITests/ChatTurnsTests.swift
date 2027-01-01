@@ -54,6 +54,19 @@ import Testing
         }
     }
 
+    @Test func quotedBlockIsOneTurn() {
+        func turns(_ lines: [String]) -> [String] {
+            var input = lines.makeIterator()
+            var turns: [String] = []
+            while let turn = readChatTurn({ _ in input.next() }) { turns.append(turn) }
+            return turns
+        }
+        #expect(turns(["one", "\"\"\"", "  two", "", "  \"\"\"", "/exit", "\"\"\" ", "three"])
+                == ["one", "  two\n\n  \"\"\"\n/exit", "three"])
+        #expect(turns(["say \"\"\"", "\"\"\"", "\"\"\""]) == ["say \"\"\"", ""])
+        #expect(turns(["\"\"\"", "never closed"]) == [])
+    }
+
     @Test func chatLineAppendsAUserTurn() {
         var messages = [["role": "system", "content": "be brief"]]
         #expect(handleChatLine("  /etc/hosts ", messages: &messages) == .answer)

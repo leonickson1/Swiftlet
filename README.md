@@ -199,7 +199,8 @@ swift build -c release
 git diff | .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack "Review this diff"
 # With no turns in a terminal it chats interactively. /reset starts over and
 # keeps --system, /exit or Ctrl-D quits, Ctrl-C stops the answer being written
-# (at the empty prompt it quits):
+# (at the prompt it quits). The arrow keys edit the line and bring back earlier
+# turns; a line of """ starts a multi-line turn and another one ends it:
 .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack
 
 # One-shot generation with stats:
