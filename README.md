@@ -41,8 +41,8 @@ MacBook Pro built from source:
 Qwen4's 11.5 GB n-gram embedding table stays on the SSD like the experts,
 since each token reads only 16 rows of it. With a 0.25 GB cache and every
 expert miss read from the SSD, Qwen4 runs in 1.9 GiB at about 10 tok/s. It
-needs a build from source for now; `swiftlet chat` and the server run it with
-reasoning off.
+needs a build from source for now. Reasoning is off by default in
+`swiftlet chat` and the server. See [Thinking](#thinking) to opt in.
 
 The dense core (attention, DeltaNet, routers, shared experts, embeddings) is
 loaded once; the routed experts stay on the SSD and pass through the expert
@@ -191,7 +191,7 @@ swift build -c release
 # Verify a finished download against the source hashes (optional):
 #   python3 scripts/verify_container.py <base-url or org/repo> <container-dir>
 
-# Chat (applies the model chat template, disables the reasoning block,
+# Chat (applies the model chat template with reasoning off by default,
 # keeps conversation state so follow-ups prefill only the new turn;
 # piped stdin becomes the prompt, or is appended to the last turn):
 .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack \
@@ -232,6 +232,32 @@ cache to 256 MiB.
 Requirements: Apple Silicon, macOS 14+ or iOS 17+, and free SSD space for the
 container (18 GB for the 35B, 34 GB for the 8-bit 35B, 42 GB for the 80B,
 111 GB for the 4-bit 180B).
+
+### Thinking
+
+On Qwen3.6 and Qwen4, `--think` sends reasoning, prompts and diagnostics to
+stderr. Only the answer goes to stdout.
+
+```sh
+.build/release/swiftlet chat ~/models/qwen3.6-35b.qpack --think \
+  "How many seconds are in a leap year?"
+```
+
+For `POST /v1/chat/completions`, set
+`"chat_template_kwargs": {"enable_thinking": true}` in the request body.
+With the OpenAI Python client, pass it in
+`extra_body={"chat_template_kwargs": {"enable_thinking": True}}`.
+The assistant's `reasoning_content` and `content` fields carry reasoning and
+answer separately, both on `message` and in streaming `delta` objects. Both count
+toward the token limit. A response cut off before `</think>` has
+`finish_reason: "length"` and no answer.
+
+For a follow-up, send the assistant's `reasoning_content` back along with
+its `content`. This costs context but lets Swiftlet reuse an exact token
+prefix. The CLI includes it automatically. Omitting it or re-encoding
+the same text to different token IDs can require a fresh prefill.
+Thinking defaults to temperature 1 and top-p 0.95. Explicit
+sampling settings still apply.
 
 ## How it works
 

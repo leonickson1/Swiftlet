@@ -58,6 +58,18 @@ public final class SwiftletSession: @unchecked Sendable {
         /// is already a deterministic function of the history.
         public var seed: UInt64?
         public init() {}
+        /// General thinking-mode settings from the Qwen3.6 and Qwen4 model
+        /// cards. Keep the session's loop guards and any caller overrides.
+        package static func chat(thinking: Bool, qwen4: Bool, greedy: Bool) -> Self {
+            var o = greedy ? Self.greedy : Self()
+            if thinking {
+                if !greedy { o.temperature = 1 }
+                o.topP = 0.95
+                o.presencePenalty = qwen4 ? 0 : 1.5
+            }
+            return o
+        }
+
         public static var greedy: GenerationOptions {
             var o = GenerationOptions()
             o.temperature = 0
@@ -82,7 +94,14 @@ public final class SwiftletSession: @unchecked Sendable {
     private let encodeText: (String) -> [Int]
     private let decodeTokens: ([Int]) -> String
     private let renderMessages: ([[String: String]]) throws -> [Int]
-    private let renderTools: ([Message], [ToolSpec]?) throws -> [Int]
+    private let renderStructured: ([Message], [ToolSpec]?, Bool) throws -> [Int]
+    private let thinkEnd: Int?
+    package var supportsThinking: Bool { thinkEnd != nil }
+
+    package func thinkingStream(enabled: Bool) -> ThinkingStream {
+        ThinkingStream(enabled: enabled, bareTag: !usesThinkPrompt)
+    }
+
     private let generationCleanupHook: (() -> Void)?
     private let metricsLock = NSLock()
     private var _lastMetrics = Metrics()
@@ -120,6 +139,8 @@ public final class SwiftletSession: @unchecked Sendable {
         let thinkSwitch = !usesThinkPrompt && !thinkTag.isEmpty && probe.count >= thinkTag.count
             && Array(probe.suffix(thinkTag.count)) == thinkTag
         closedThinkBlock = thinkSwitch ? "<think></think>" : (usesThinkPrompt ? "<think>\n\n</think>\n\n" : "")
+        let close = tokenizer.encode(text: "</think>")
+        thinkEnd = (usesThinkPrompt || thinkSwitch) && close.count == 1 ? close[0] : nil
         generationCleanupHook = nil
         print("[SwiftletSession] tokenizer ok; building Metal model...")
         do {
@@ -147,9 +168,12 @@ public final class SwiftletSession: @unchecked Sendable {
         renderMessages = {
             try Self.renderChatTemplate($0, tokenizer: tokenizer, modelType: modelType, bareThinkTag: thinkSwitch)
         }
-        renderTools = { messages, tools in
-            try tokenizer.applyChatTemplate(
-                messages: messages, tools: tools, additionalContext: ["enable_thinking": false])
+        renderStructured = { messages, tools, thinking in
+            let context = thinking
+                ? ["enable_thinking": true, "preserve_thinking": true]
+                : ["enable_thinking": false]
+            return try tokenizer.applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: context)
         }
         generator = TextGenerator(model: model)
         // When EOS is gated, greedy 80B can emit a marker such as
@@ -198,7 +222,7 @@ public final class SwiftletSession: @unchecked Sendable {
         encodeText: @escaping (String) -> [Int],
         decodeTokens: @escaping ([Int]) -> String,
         renderMessages: @escaping ([[String: String]]) throws -> [Int],
-        renderTools: @escaping ([Message], [ToolSpec]?) throws -> [Int] = { _, _ in
+        renderStructured: @escaping ([Message], [ToolSpec]?, Bool) throws -> [Int] = { _, _, _ in
             throw TokenizerError.missingChatTemplate
         },
         suppressedIds: Set<Int> = [],
@@ -217,7 +241,8 @@ public final class SwiftletSession: @unchecked Sendable {
         self.encodeText = encodeText
         self.decodeTokens = decodeTokens
         self.renderMessages = renderMessages
-        self.renderTools = renderTools
+        self.renderStructured = renderStructured
+        self.thinkEnd = usesThinkPrompt ? encodeText("</think>").first : nil
         if let tokenizerConfig {
             bans = Self.tokenBans(config: tokenizerConfig, eos: generator.eosTokens, encode: encodeText)
         } else {
@@ -238,17 +263,15 @@ public final class SwiftletSession: @unchecked Sendable {
     // Conversation cache: the decode state persists across turns, so a
     // follow-up message only needs its own turn prefilled — without this,
     // every follow-up reprocesses the entire conversation (which at ~1 s/token
-    // on a phone reads as "stuck on ..."). Whether the incoming messages
-    // extend the cached conversation is decided by comparing message content,
-    // not template tokens: the re-rendered template drops the think block from
-    // past assistant turns, so token-prefix comparison always diverges.
+    // on a phone reads as "stuck on ..."). Plain turns compare message
+    // content because the template can drop old empty thinking blocks.
     private var convState = QwenCPUModel.DecodeState()
     private var lastMessages: [[String: String]] = []
     private var lastReplyText = ""
     private var statePrimed = false
-    // Tool turns can share the same (often empty) assistant text while calling
-    // different functions. Reuse only an exact prefix of the rendered tokens.
-    private var toolPrefix: [Int] = []
+    // Identical answers can hide different tool calls or reasoning. Reuse
+    // these histories only on an exact prefix of the rendered token IDs.
+    private var renderedPrefix: [Int] = []
 
     /// Drops the cached conversation (e.g. when the user starts a new chat).
     /// A generation in flight is cancelled first, then the reset is ordered
@@ -272,7 +295,7 @@ public final class SwiftletSession: @unchecked Sendable {
         lastMessages = []
         lastReplyText = ""
         statePrimed = false
-        toolPrefix = []
+        renderedPrefix = []
     }
 
     // Memory-pressure shrink coordination: shrinkCache replaces the expert
@@ -498,12 +521,12 @@ public final class SwiftletSession: @unchecked Sendable {
     /// no verbatim repetition loop — can recur, which is the deterministic
     /// loop-breaker greedy decode needs (issue #13). Returns an empty set when
     /// `n` disables the guard or there is not yet a full n-gram of history.
-    static func noRepeatNGramBanned(generated: [Int], n: Int) -> Set<Int> {
+    static func noRepeatNGramBanned(generated: ArraySlice<Int>, n: Int) -> Set<Int> {
         guard n >= 2, generated.count >= n else { return [] }
         let prefix = Array(generated.suffix(n - 1))
-        let lastStart = generated.count - (n - 1)   // exclusive: skips `prefix` itself
+        let lastStart = generated.endIndex - (n - 1)   // exclusive: skips `prefix` itself
         var banned = Set<Int>()
-        var i = 0
+        var i = generated.startIndex
         while i < lastStart {
             if Array(generated[i..<i + (n - 1)]) == prefix {
                 banned.insert(generated[i + (n - 1)])
@@ -557,7 +580,7 @@ public final class SwiftletSession: @unchecked Sendable {
     }
 
     private func sample(_ logitsIn: [Float], options: GenerationOptions,
-                        generated: [Int], seen: [Int: Int], banEOS: Bool, suppressedIds: Set<Int>,
+                        generated: ArraySlice<Int>, seen: [Int: Int], banEOS: Bool, suppressedIds: Set<Int>,
                         rng: inout SamplerRNG) -> Int {
         var logits = logitsIn
         let vocab = min(config.vocabSize, logits.count)
@@ -637,7 +660,7 @@ public final class SwiftletSession: @unchecked Sendable {
     /// retain the original role/content API and its continuation logic.
     package enum ChatPrompt: Sendable {
         case text([[String: String]])
-        case tools(messages: [Message], definitions: [ToolSpec]?)
+        case structured(messages: [Message], definitions: [ToolSpec]?, thinking: Bool = false)
     }
 
     package func streamChat(
@@ -674,20 +697,25 @@ public final class SwiftletSession: @unchecked Sendable {
                     }
 
                     let suffix: [Int]
-                    let suppressedIds: Set<Int>
+                    let answerBans: Set<Int>
+                    var closingTag: Int?
                     switch prompt {
                     case .text(let messages):
-                        suppressedIds = self.bans.plain
+                        answerBans = self.bans.plain
                         if let delta = self.continuationIds(messages) {
                             suffix = delta
                         } else {
                             self.resetConversationState()
                             suffix = try self.freshPromptIds(messages)
                         }
-                    case .tools(let messages, let definitions):
-                        suppressedIds = definitions?.isEmpty == false ? self.bans.withTools : self.bans.plain
-                        let ids = try self.renderTools(messages, definitions)
-                        let prefix = self.toolPrefix
+                    case .structured(let messages, let definitions, let thinking):
+                        answerBans = definitions?.isEmpty == false ? self.bans.withTools : self.bans.plain
+                        if thinking {
+                            guard let end = self.thinkEnd else { throw UnsupportedThinking() }
+                            closingTag = end
+                        }
+                        let ids = try self.renderStructured(messages, definitions, thinking)
+                        let prefix = self.renderedPrefix
                         if !prefix.isEmpty, self.convState.position == prefix.count,
                            ids.count > prefix.count, ids.starts(with: prefix) {
                             suffix = Array(ids.dropFirst(prefix.count))
@@ -695,6 +723,13 @@ public final class SwiftletSession: @unchecked Sendable {
                             self.resetConversationState()
                             suffix = ids
                         }
+                    }
+                    // Only the open block may emit </think>. Tool calls
+                    // become available after it closes.
+                    var suppressedIds = answerBans
+                    if let closingTag {
+                        suppressedIds = self.bans.plain
+                        suppressedIds.remove(closingTag)
                     }
                     // Admission runs before any model call, so a rejection
                     // leaves the cached conversation exactly as the client
@@ -717,6 +752,7 @@ public final class SwiftletSession: @unchecked Sendable {
                     let start = Date()
                     var firstTokenAt: Date?
                     var generated: [Int] = []
+                    var repetitionStart = 0
                     var generatedCounts: [Int: Int] = [:]
                     var samplerRNG = SamplerRNG(seed: options.seed)
                     var stopFilter = StopSequenceFilter(stopSequences: options.stopSequences)
@@ -763,7 +799,7 @@ public final class SwiftletSession: @unchecked Sendable {
                                 eosAllowed = false
                             }
                             let best = self.sample(
-                                logits, options: options, generated: generated,
+                                logits, options: options, generated: generated[repetitionStart...],
                                 seen: generatedCounts, banEOS: !eosAllowed,
                                 suppressedIds: suppressedIds, rng: &samplerRNG
                             )
@@ -774,7 +810,16 @@ public final class SwiftletSession: @unchecked Sendable {
 
                             if firstTokenAt == nil { firstTokenAt = Date() }
                             generated.append(best)
-                            generatedCounts[best, default: 0] += 1
+                            if best == closingTag {
+                                suppressedIds = answerBans
+                                suppressedIds.insert(best)
+                                // A result worked out in the reasoning must
+                                // still be legal to repeat in the answer.
+                                repetitionStart = generated.count
+                                generatedCounts.removeAll(keepingCapacity: true)
+                            } else {
+                                generatedCounts[best, default: 0] += 1
+                            }
 
                             // Decode cumulatively so a stop can cross arbitrary
                             // token boundaries. The filter also owns the UTF-8
@@ -854,9 +899,11 @@ public final class SwiftletSession: @unchecked Sendable {
                             self.lastMessages = messages
                             self.lastReplyText = stopFilter.output
                             self.statePrimed = true
-                        case .tools:
-                            self.toolPrefix.append(contentsOf: suffix)
-                            self.toolPrefix.append(contentsOf: generated)
+                        case .structured:
+                            // Re-encoding the same bytes can produce a different
+                            // BPE sequence. Only reuse IDs the model actually saw.
+                            self.renderedPrefix.append(contentsOf: suffix)
+                            self.renderedPrefix.append(contentsOf: generated)
                         }
                     } else {
                         self.resetConversationState()

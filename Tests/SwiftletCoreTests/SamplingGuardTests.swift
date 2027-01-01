@@ -135,7 +135,7 @@ import Testing
     /// the same logits at every step, with greedy options and no repetition
     /// guards so only the EOS gate decides when generation ends.
     private func eosSession(
-        _ logits: [Float], tokenizerConfig: Data? = nil
+        _ logits: [Float], tokenizerConfig: Data? = nil, thinking: Bool = false
     ) throws -> (SwiftletSession, URL) {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftlet-early-stop-\(UUID().uuidString)")
@@ -154,8 +154,8 @@ import Testing
                 String(String.UnicodeScalarView(tokens.compactMap { Unicode.Scalar($0) }))
             },
             renderMessages: { _ in [10] },
-            renderTools: { _, _ in [10] },
-            tokenizerConfig: tokenizerConfig)
+            renderStructured: { _, _, _ in [10] },
+            tokenizerConfig: tokenizerConfig, usesThinkPrompt: thinking)
         return (session, tempDir)
     }
 
@@ -172,6 +172,45 @@ import Testing
         options.frequencyPenalty = 0
         options.noRepeatNGram = 0
         return options
+    }
+
+    @Test func reasoningCannotBanTheAnswer() async throws {
+        // A, C, </think> win in order. The answer should be able to
+        // repeat AC even with both repetition controls turned on.
+        let config = Data(#"{"added_tokens_decoder":{"10":{"content":"</think>"}}}"#.utf8)
+        let logits = try tinyLogits([65: 5, 67: 4.9, 10: 4.8, 68: 4.7])
+        let (session, dir) = try eosSession(logits, tokenizerConfig: config, thinking: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var options = SwiftletSession.GenerationOptions.greedy
+        options.noRepeatNGram = 2
+        let result = try await collect(session.streamChat(
+            prompt: .structured(messages: [], definitions: nil, thinking: true),
+            maxNew: 5, options: options))
+        #expect(result == "AC\nAC")
+    }
+
+    @Test func onlyThinkingCanCloseTheBlockAndOnlyOnce() async throws {
+        // 10 = closing tag, 65 = text, 67 = tool, 68 = opening tag.
+        let config = Data("""
+        {"added_tokens_decoder": {
+            "10": {"content": "</think>"},
+            "67": {"content": "<tool_call>"},
+            "68": {"content": "<think>"}
+        }}
+        """.utf8)
+        let logits = try tinyLogits([10: 6, 65: 2, 67: 8, 68: 9])
+        let (session, dir) = try eosSession(logits, tokenizerConfig: config, thinking: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func sample(_ prompt: SwiftletSession.ChatPrompt) async throws -> String {
+            try await collect(session.streamChat(prompt: prompt, maxNew: 2, options: guardlessGreedy))
+        }
+        #expect(try await sample(.text([])) == "AA")
+        #expect(try await sample(.structured(messages: [], definitions: nil, thinking: true)) == "\nA")
+        let tools = SwiftletSession.ChatPrompt.structured(
+            messages: [], definitions: [["type": "function"]], thinking: true)
+        #expect(try await sample(tools) == "\nC")
+        #expect(try await sample(.text([])) == "AA")
     }
 
     // Qwen3-Next-80B lists the tool tags with special=false, Qwen4 with
@@ -198,12 +237,12 @@ import Testing
         }
         let plain = SwiftletSession.ChatPrompt.text([["role": "user", "content": "hi"]])
         #expect(try await sample(plain) == "A")
-        let active = SwiftletSession.ChatPrompt.tools(messages: [], definitions: [["type": "function"]])
+        let active = SwiftletSession.ChatPrompt.structured(messages: [], definitions: [["type": "function"]])
         #expect(try await sample(active) == (tag == 67 ? "CC" : "DD"))
         // A previous call may still require structured rendering when
         // tool_choice is none on the current request.
-        #expect(try await sample(.tools(messages: [], definitions: nil)) == "A")
-        #expect(try await sample(.tools(messages: [], definitions: [])) == "A")
+        #expect(try await sample(.structured(messages: [], definitions: nil)) == "A")
+        #expect(try await sample(.structured(messages: [], definitions: [])) == "A")
         #expect(try await sample(plain) == "A")
     }
 

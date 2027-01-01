@@ -465,34 +465,77 @@ func lookaheadSummary(_ metal: QwenMetalModel) -> String? {
     return line
 }
 
-/// Multi-turn chat through SwiftletSession — the exact code path the app
-/// uses (template + no-think prompt, conversation cache, sampling).
+/// Multi-turn chat through SwiftletSession. Thinking is opt-in.
 /// `interactive` reads the turns from the terminal instead of `turns`.
-func runChat(modelDir: String, turns: [String], interactive: Bool, maxNew: Int, cacheGB: Double, greedy: Bool, system: String?) async throws {
+func runChat(
+    modelDir: String, turns: [String], interactive: Bool, maxNew: Int, cacheGB: Double,
+    greedy: Bool, thinking: Bool, system: String?
+) async throws {
+    // Session and Metal startup, prompt echoes and stop diagnostics all use
+    // print(). Keep them off a --think answer pipe from the very first byte.
+    let output = thinking ? try reserveAnswerOutput() : nil
+    defer {
+        if let output {
+            fflush(stdout)
+            _ = dup2(output.fileDescriptor, STDOUT_FILENO)
+        }
+    }
     let session = try await SwiftletSession(
         modelDir: URL(fileURLWithPath: modelDir), cacheBudgetGB: cacheGB)
+    if thinking && !session.supportsThinking { throw UnsupportedThinking() }
     var messages: [[String: String]] = []
     if let system { messages.append(["role": "system", "content": system]) }
-    let options = greedy ? SwiftletSession.GenerationOptions.greedy
-                         : SwiftletSession.GenerationOptions()
+    let options = SwiftletSession.GenerationOptions.chat(
+        thinking: thinking, qwen4: session.config.isQwen4, greedy: greedy)
 
-    /// Stream the answer to the last message and return its text.
-    func answer(cancellation: GenerationCancellation? = nil) async throws -> String {
-        var reply = ""
-        for try await delta in session.streamChat(
-            messages: messages, maxNew: maxNew, options: options, cancellation: cancellation
-        ) {
-            print(delta, terminator: "")
-            fflush(stdout)
-            reply += delta
+    func answer(cancellation: GenerationCancellation? = nil) async throws -> [String: String] {
+        let prompt: SwiftletSession.ChatPrompt = thinking
+            ? .structured(messages: messages, definitions: nil, thinking: true) : .text(messages)
+        var split = session.thinkingStream(enabled: thinking)
+        var reply = "", reasoning = ""
+        func finishReasoningLine() {
+            if !reasoning.isEmpty && !reasoning.hasSuffix("\n") {
+                FileHandle.standardError.write(Data("\n".utf8))
+            }
         }
-        print("")
+        func emit(_ part: ThinkingStream.Delta) {
+            if !part.reasoning.isEmpty {
+                FileHandle.standardError.write(Data(part.reasoning.utf8))
+                reasoning += part.reasoning
+            }
+            if !part.content.isEmpty {
+                if let output {
+                    if reply.isEmpty { finishReasoningLine() }
+                    output.write(Data(part.content.utf8))
+                } else {
+                    print(part.content, terminator: "")
+                    fflush(stdout)
+                }
+                reply += part.content
+            }
+        }
+        fflush(stdout)
+        for try await delta in session.streamChat(
+            prompt: prompt, maxNew: maxNew, options: options, cancellation: cancellation
+        ) {
+            emit(split.consume(delta))
+        }
+        emit(split.finish())
+        if let output {
+            if !reply.isEmpty { output.write(Data("\n".utf8)) }
+            if reply.isEmpty { finishReasoningLine() }
+            fflush(stdout)
+        } else {
+            print("")
+        }
         let m = session.lastMetrics
         FileHandle.standardError.write(Data(String(
             format: "[turn] prefill %d tok, ttft %.1fs, %d generated @ %.2f tok/s\n",
             m.promptTokens, m.timeToFirstToken, m.generatedTokens, m.tokensPerSecond
         ).utf8))
-        return reply
+        var message = ["role": "assistant", "content": reply]
+        if thinking { message["reasoning_content"] = reasoning }
+        return message
     }
 
     guard interactive else {
@@ -500,7 +543,7 @@ func runChat(modelDir: String, turns: [String], interactive: Bool, maxNew: Int, 
             messages.append(["role": "user", "content": turn])
             print("\n>>> \(turn)")
             let reply = try await answer()
-            messages.append(["role": "assistant", "content": reply])
+            messages.append(reply)
         }
         return
     }
@@ -529,10 +572,10 @@ func runChat(modelDir: String, turns: [String], interactive: Bool, maxNew: Int, 
         }
         do {
             let reply = try await answer(cancellation: cancellation)
-            if cancellation.isCancelled && reply.isEmpty {
+            if cancellation.isCancelled && reply["content"] == "" {
                 messages.removeLast()
             } else {
-                messages.append(["role": "assistant", "content": reply])
+                messages.append(reply)
             }
         } catch {
             // A turn that does not fit the context must not end the session.
@@ -649,7 +692,7 @@ case "generate" where args.count >= 3:
     }
 case "chat" where args.count >= 3:
     do {
-        let parsedTurns = try parseChatTurns(args.dropFirst(3))
+        let (parsedTurns, thinking) = try parseChatTurns(args.dropFirst(3))
         let maxNew = numericFlag("--max-new", default: 256, in: 1...Int.max)
         let cacheGB = numericFlag("--cache-gb", default: 8, in: cacheGBRange)
         let interactive = parsedTurns.isEmpty && isatty(STDIN_FILENO) != 0
@@ -662,6 +705,7 @@ case "chat" where args.count >= 3:
             maxNew: maxNew,
             cacheGB: cacheGB,
             greedy: args.contains("--greedy"),
+            thinking: thinking,
             system: flagValue(args, "--system")
         )
     } catch let error as UnknownChatFlag {
@@ -680,7 +724,7 @@ default:
         "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",
         "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
         "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
-        "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--system \"...\"]",
+        "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--think] [--system \"...\"]",
         "                piped stdin becomes the prompt, or is appended to the last turn",
         "                no turns in a terminal: interactive chat (/reset, /exit or Ctrl-D; Ctrl-C stops an answer;",
         "                \"\"\" on its own line starts and ends a multi-line turn)",

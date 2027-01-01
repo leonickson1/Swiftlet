@@ -180,7 +180,7 @@ import Testing
         let session = SwiftletSession(
             testingModel: model, modelDir: model.modelDir, encodeText: { _ in [30] },
             decodeTokens: { _ in "A" }, renderMessages: { _ in [90] },
-            renderTools: { messages, tools in
+            renderStructured: { messages, tools, _ in
                 // 65 is the probe's generated token. The template has an
                 // empty assistant text for both functions, but different IDs.
                 let header = tools?.first?["name"] as? String == "forecast" ? 10 : 20
@@ -196,7 +196,7 @@ import Testing
                 messages.append(["role": "tool", "content": "sunny"])
             }
             let stream = session.streamChat(
-                prompt: .tools(messages: messages, definitions: [["name": name]]),
+                prompt: .structured(messages: messages, definitions: [["name": name]]),
                 maxNew: 1, options: .greedy
             )
             for try await _ in stream {}
@@ -214,6 +214,47 @@ import Testing
         #expect(model.calls[10].tokens == [20, 11, 65, 12, 13])
         for try await _ in session.streamChat(messages: [["role": "user", "content": "weather"]], maxNew: 1) {}
         #expect(model.calls[12].tokens == [90])
+    }
+
+    @Test(arguments: [false, true])
+    func thinkingReuseRequiresIdenticalTokenIDs(alternateSpelling: Bool) async throws {
+        let model = try SessionProbeModel(
+            modelDir: Self.fixturesDir.appendingPathComponent("tiny-model"), blockFirstCall: false
+        )
+        // The sampled token 65 and the pair 63,64 both decode to "A".
+        // Only the former is in the model's state.
+        let spelling = alternateSpelling ? [63, 64] : [65]
+        let session = SwiftletSession(
+            testingModel: model, modelDir: model.modelDir,
+            encodeText: { $0 == "A" ? spelling : [30] },
+            decodeTokens: { _ in "A" }, renderMessages: { _ in [90] },
+            renderStructured: { messages, _, thinking in
+                #expect(thinking)
+                if messages.count == 1 { return [11] }
+                let echoed = messages[1]["reasoning_content"] as? String == "A"
+                return [11] + (echoed ? spelling : []) + [12]
+            }, usesThinkPrompt: true
+        )
+        func turn(_ echo: Bool? = nil) async throws {
+            var history = [["role": "user", "content": "one"]]
+            if let echo {
+                var reply = ["role": "assistant", "content": ""]
+                if echo { reply["reasoning_content"] = "A" }
+                history += [reply, ["role": "user", "content": "two"]]
+            }
+            let stream = session.streamChat(
+                prompt: .structured(messages: history, definitions: nil, thinking: true),
+                maxNew: 1, options: .greedy)
+            for try await _ in stream {}
+        }
+        try await turn()
+        try await turn(true)
+        #expect(model.calls[2].tokens == (alternateSpelling ? [11, 63, 64, 12] : [12]))
+        try await turn()
+        try await turn(false)
+        #expect(model.calls[6].tokens == [11, 12])
+        for try await _ in session.streamChat(messages: [["role": "user", "content": "one"]], maxNew: 1) {}
+        #expect(model.calls[8].tokens == [90])
     }
 
     /// Issue #9: a token boundary that splits a multi-byte character decodes

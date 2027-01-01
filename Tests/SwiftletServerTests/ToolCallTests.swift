@@ -44,7 +44,7 @@ import SwiftletCore
             {"role":"tool","tool_call_id":"c1","content":"sunny"}]}
             """#
         let r = try JSONDecoder().decode(ChatRequest.self, from: Data(raw.utf8))
-        guard case .tools(let messages, let definitions) = try r.prompt(foldDeveloperRole: true)
+        guard case .structured(let messages, let definitions, false) = try r.prompt(foldDeveloperRole: true)
         else { Issue.record("expected the tool template"); return }
         let definition = try #require(definitions?.first?["function"] as? [String: Any])
         #expect(definition["strict"] as? Bool == true)
@@ -227,7 +227,7 @@ import SwiftletCore
         let data = try JSONSerialization.data(withJSONObject: ["messages": [message], "tool_choice": "none"])
         let history = try JSONDecoder().decode(ChatRequest.self, from: data)
         // Suppress new calls without erasing the previous ones.
-        guard case .tools(let rendered, let tools) = try history.prompt(foldDeveloperRole: false)
+        guard case .structured(let rendered, let tools, false) = try history.prompt(foldDeveloperRole: false)
         else { Issue.record("dropped previous calls"); return }
         #expect(tools == nil)
         #expect((rendered[0]["tool_calls"] as? [[String: Any]])?.count == 2)

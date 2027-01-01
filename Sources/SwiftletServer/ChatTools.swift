@@ -106,17 +106,21 @@ extension ChatRequest {
     func prompt(foldDeveloperRole: Bool) throws -> SwiftletSession.ChatPrompt {
         let plain = chatMessages(self, foldDeveloperRole: foldDeveloperRole)
         let definitions = activeTools.map(\.definition)
-        guard !definitions.isEmpty || messages.contains(where: {
+        guard thinking || !definitions.isEmpty || messages.contains(where: {
             $0.tool_calls?.isEmpty == false || $0.tool_call_id != nil
         }) else { return .text(plain) }
 
         var history: [[String: any Sendable]] = plain
         for (i, message) in messages.enumerated() {
+            if thinking, message.role == "assistant" {
+                history[i]["reasoning_content"] = message.reasoning_content ?? ""
+            }
             if let calls = message.tool_calls, !calls.isEmpty {
                 history[i]["tool_calls"] = try calls.map { try $0.forTemplate() }
             }
             if let id = message.tool_call_id { history[i]["tool_call_id"] = id }
         }
-        return .tools(messages: history, definitions: definitions.isEmpty ? nil : definitions)
+        return .structured(messages: history, definitions: definitions.isEmpty ? nil : definitions,
+                           thinking: thinking)
     }
 }

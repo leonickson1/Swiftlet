@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -112,6 +113,30 @@ class CommandFailures(unittest.TestCase):
                     if arguments[0] != "chat":
                         self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr.count(diagnostic), 1, result.stderr)
+
+    def test_think_pipe_is_empty_until_the_block_closes(self):
+        command = [str(BIN_DIR / "swiftlet"), "chat"]
+        flags = ["--think", "--greedy", "--max-new", "1"]
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "model"
+            shutil.copytree(TINY_MODEL, model)
+            path = model / "tokenizer_config.json"
+            config = json.loads(path.read_text())
+            config["chat_template"] += "{% if enable_thinking is not false %}<think>{% endif %}"
+            path.write_text(json.dumps(config))
+            result = subprocess.run(
+                [*command, str(model), *flags], input="hi", capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("[turn] prefill", result.stderr)
+
+        unsupported = subprocess.run(
+            [*command, str(TINY_MODEL), *flags], input="hi", capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(unsupported.returncode, 0)
+        self.assertEqual(unsupported.stdout, "")
+        self.assertIn("does not support thinking", unsupported.stderr)
 
     def test_chat_piped_input_matches_direct_prompt(self):
         command = [str(BIN_DIR / "swiftlet"), "chat", str(TINY_MODEL), "--greedy", "--max-new", "8"]

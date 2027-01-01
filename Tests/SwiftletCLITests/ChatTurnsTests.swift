@@ -6,11 +6,18 @@ import Testing
     @Test func flagsAndValuesAreNotTurns() throws {
         let args = ["hi", "--system", "be brief", "--greedy", "next", "--max-new", "64",
                     "--cache-gb", "0.5", "-1"]
-        #expect(try parseChatTurns(args[...]) == ["hi", "next", "-1"])
+        #expect(try parseChatTurns(args[...]).turns == ["hi", "next", "-1"])
     }
 
     @Test func flagsAloneLeaveTheDefaultTurnToTheCaller() throws {
-        #expect(try parseChatTurns(["--greedy", "--system", "--literal"]) == [])
+        #expect(try parseChatTurns(["--greedy", "--system", "--literal"]).turns == [])
+    }
+
+    @Test func thinkingIsAFlagOnlyOutsideAValue() throws {
+        let parsed = try parseChatTurns(["one", "--think", "--greedy", "two"])
+        #expect(parsed.thinking)
+        #expect(parsed.turns == ["one", "two"])
+        #expect(try !parseChatTurns(["--system", "--think"]).thinking)
     }
 
     @Test func typoIsRejectedBeforeItsValueBecomesATurn() {
