@@ -159,27 +159,30 @@ container or repacks raw shards as they arrive.
 | `Qpack.Error` | Cause |
 | --- | --- |
 | `notAContainer` | No manifest or wrong magic |
+| `unsupportedVersion` | The manifest declares a version other than 1 |
 | `missingFile` | A listed path, the layout or an implied layer file is missing |
 | `sizeMismatch` | A listed path has a different byte length |
 | `layoutMismatch` | Nonpositive counts or stride, overflow in the layer length, empty section list, wrong number of layer flags, negative offset, nonpositive section size, section outside the stride, or a layer length inconsistent with the layout |
 
-The verifier checks listed sizes first. A truncated listed layer can therefore
-fail with `sizeMismatch` before the layout check. JSON decoding and file
-I/O can throw their own errors. Structural verification does not check
-tensor names, shapes, overlap or alignment. A model loader still needs to
-check the projections and quantization it uses.
+The verifier checks the magic and version before file sizes. A truncated
+listed layer can fail with `sizeMismatch` before the layout check.
+JSON decoding and file I/O can throw their own errors. Structural
+verification does not check tensor names, shapes, overlap or alignment.
+Model loaders must check the projections and quantization they use.
 
 The three other `Qpack.Error` cases concern writing. `occupiedOutput`
 protects an existing checkpoint, `interruptedInstall` prevents a
 non-resumable repack over a partial install, and `insufficientSpace`
 means the remaining data plus a 1 GiB margin would exceed available space.
 
-Writers emit version 1. Swiftlet's verifier currently decodes the version
-without rejecting other integers. A v1-only reader should check the
-version before interpreting bytes. Changes to field meanings, required
-fields, addressing or bit packing that break a v1 reader need a new
-version. Different counts and offsets expressed by the existing fields
-do not.
+Swiftlet reads and writes version 1. For a packed source the streaming
+installer checks the version before creating the output directory or
+downloading any files beyond the manifest. If the version is unsupported,
+upgrade Swiftlet or choose a version 1 container.
+
+Changes to field meanings, required fields, addressing or bit packing that
+break a v1 reader need a new version. Different counts and offsets expressed
+by the existing fields do not.
 
 [example]: https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-qpack/tree/a7bfb551f3a703a804fd0ab190274b745af7305d
 [manifest]: https://huggingface.co/Leonickson/Qwen3.6-35B-A3B-qpack/blob/a7bfb551f3a703a804fd0ab190274b745af7305d/manifest.json

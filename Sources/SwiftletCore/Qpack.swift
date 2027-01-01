@@ -43,12 +43,20 @@ public enum Qpack {
         public let quantBits: Int?
         public let quantGroupSize: Int?
         public let files: [String: Int]   // relative path -> byte size
+
+        func checkVersion() throws {
+            guard version == Qpack.manifestVersion else {
+                throw Qpack.Error.unsupportedVersion(found: version, supported: Qpack.manifestVersion)
+            }
+        }
     }
 
     public enum Error: Swift.Error, CustomStringConvertible {
         /// No `manifest.json`: not a qpack container. The installer writes the
         /// manifest last, so this is also what an interrupted install looks like.
         case notAContainer(String)
+        /// A recognized container whose format this reader cannot interpret.
+        case unsupportedVersion(found: Int, supported: Int)
         /// A file the manifest lists is absent.
         case missingFile(String)
         /// A file's size on disk disagrees with the manifest: a truncated or
@@ -73,6 +81,8 @@ public enum Qpack {
             switch self {
             case .notAContainer(let dir):
                 return "\(dir) is not a qpack container (no manifest.json; an interrupted install looks the same way -- re-run it to resume)"
+            case .unsupportedVersion(let found, let supported):
+                return "qpack version \(found) is unsupported. This Swiftlet reads version \(supported). Upgrade Swiftlet."
             case .occupiedOutput(let dir, let file):
                 return "\(dir) already holds a checkpoint (\(file)); choose an empty output directory or remove it first"
             case .interruptedInstall(let dir):
@@ -182,6 +192,7 @@ public enum Qpack {
         }
         let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
         guard manifest.magic == "QPACK" else { throw Error.notAContainer(containerDir.path) }
+        try manifest.checkVersion()
 
         func sizeOnDisk(_ relative: String) throws -> Int {
             let path = containerDir.appendingPathComponent(relative).path
