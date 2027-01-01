@@ -67,8 +67,9 @@ Use the exact method and path. A trailing slash or query string changes
 the route.
 
 **GET /v1/models** returns a list with one entry owned by `swiftlet`.
-Its ID is the `model_type` string from `config.json`, or `swiftlet` if
-unavailable. Run the client examples in another terminal.
+Read `data[0].id` for the model ID. The server uses that same ID in the
+`model` field of each chat response and every streamed chunk, even if your
+request named a different model. Run the client examples in another terminal.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/models
