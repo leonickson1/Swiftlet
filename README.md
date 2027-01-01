@@ -246,8 +246,8 @@ routes every token to 10 of 512 experts (80B) or 8 of 256 (35B). Swiftlet:
 - keeps the dense weights resident: attention, DeltaNet projections, routers,
   shared experts, embeddings. About 1.3 GB for either model at 4-bit;
 - repacks the tens of thousands of routed experts into fixed-stride blobs in
-  a `.qpack` container, so fetching one expert is exactly one `pread` from
-  SSD, with no mmap;
+  a [`.qpack` container](docs/qpack.md), so fetching one expert is exactly
+  one `pread` from SSD, with no mmap;
 - caches experts in a bounded pool with least-recently-used eviction. Expert
   routing is strongly local within a response, so an 8 GB cache serves 92
   percent (35B) and 83 percent (80B) of expert loads;

@@ -12,9 +12,9 @@ import Foundation
 ///       layout.json          expert stride + intra-blob section offsets
 ///       layer_00.bin ...     one fixed-stride blob per expert, page aligned
 ///
-/// One expert blob packs the six quantized sub-tensors of its three matrices
-/// contiguously (gate/up/down x weight/scales/biases), so fetching an expert
-/// is exactly one pread of `expertStride` bytes.
+/// A fully quantized expert packs nine sections (gate/up/down x
+/// weight/scales/biases) in one `pread` of `expertStride` bytes.
+/// See [the v1 format](../../docs/qpack.md) for offsets and a worked example.
 public enum Qpack {
     public static let pageAlignment = 16_384
     public static let manifestVersion = 1
