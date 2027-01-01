@@ -58,12 +58,14 @@ public final class SwiftletSession: @unchecked Sendable {
         /// is already a deterministic function of the history.
         public var seed: UInt64?
         public init() {}
+
         /// General thinking-mode settings from the Qwen3.6 and Qwen4 model
         /// cards. Keep the session's loop guards and any caller overrides.
         package static func chat(thinking: Bool, qwen4: Bool, greedy: Bool) -> Self {
-            var o = greedy ? Self.greedy : Self()
+            if greedy { return .greedy }
+            var o = Self()
             if thinking {
-                if !greedy { o.temperature = 1 }
+                o.temperature = 1
                 o.topP = 0.95
                 o.presencePenalty = qwen4 ? 0 : 1.5
             }

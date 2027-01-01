@@ -31,6 +31,11 @@ import SwiftletCore
         #expect(defaults.presencePenalty == 1.5)
         #expect(on.generationOptions(qwen4: true, seed: nil).presencePenalty == 0)
 
+        let greedy = try decode(#"""
+        {"messages":[], "chat_template_kwargs":{"enable_thinking":true}, "temperature":0}
+        """#).generationOptions(qwen4: false, seed: nil)
+        #expect(greedy.temperature == 0 && greedy.presencePenalty == 0)
+
         let explicit = try decode(#"""
         {"messages":[],"chat_template_kwargs":{"enable_thinking":true},
          "temperature":0,"top_p":0.4,"presence_penalty":0.25,"frequency_penalty":0.1}
