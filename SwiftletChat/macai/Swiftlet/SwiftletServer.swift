@@ -168,14 +168,20 @@ final class SwiftletServer: ObservableObject {
 
     /// The first swiftlet-server found: the path set in Settings, then Homebrew's.
     nonisolated static func locateServer() -> URL? {
+        locateTool("swiftlet-server")
+    }
+
+    nonisolated static func locateTool(_ name: String) -> URL? {
         var candidates: [String] = []
         if let custom = UserDefaults.standard.string(forKey: serverPathKey), !custom.isEmpty {
-            candidates.append((custom as NSString).expandingTildeInPath)
+            let path = (custom as NSString).expandingTildeInPath
+            candidates.append(name == "swiftlet-server" ? path :
+                URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent(name).path)
         }
         candidates += [
-            "/opt/homebrew/bin/swiftlet-server",
-            "/usr/local/bin/swiftlet-server",
-            ("~/.local/bin/swiftlet-server" as NSString).expandingTildeInPath,
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            ("~/.local/bin/\(name)" as NSString).expandingTildeInPath,
         ]
         return candidates
             .first { FileManager.default.isExecutableFile(atPath: $0) }

@@ -19,14 +19,20 @@ struct SwiftletServiceSettings: View {
     @State private var sizes: [String: Double] = [:]
     @State private var chooseError: String?
 
-    private static let downloadCommand =
-        "swiftlet-repack --from-url https://pub-c0cfece2dbc340dbb2cd9d94310a7d68.r2.dev/qwen3.6-35b-qpack --output ~/models/qwen3.6-35b.qpack"
+    @State private var installer: Process?
+    @State private var progress: DownloadProgress?
+    @State private var downloadError: String?
+    @State private var cancelling = false
+
+    private static let source = "https://pub-c0cfece2dbc340dbb2cd9d94310a7d68.r2.dev/qwen3.6-35b-qpack"
+    private static let output = "~/models/qwen3.6-35b.qpack"
+    private static let downloadCommand = "swiftlet-repack --from-url \(source) --output \(output)"
     private let labelWidth: CGFloat = 100
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             modelRow
-            if models.isEmpty {
+            if models.isEmpty || installer != nil {
                 noModelsHelp
             }
             Divider()
@@ -36,6 +42,10 @@ struct SwiftletServiceSettings: View {
             serverRow
         }
         .onAppear(perform: loadSizes)
+        .onDisappear(perform: cancelDownload)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            cancelDownload()
+        }
     }
 
     // MARK: - Model
@@ -78,7 +88,23 @@ struct SwiftletServiceSettings: View {
 
     private var noModelsHelp: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("No models found in ~/models. To download the 35B model (18 GB), run in Terminal:")
+            if installer != nil {
+                if let progress {
+                    ProgressView(value: Double(progress.done), total: Double(max(1, progress.total))) {
+                        Text(progress.file)
+                    }
+                    Text("\(progress.done) of \(progress.total) bytes").monospacedDigit()
+                } else {
+                    ProgressView("Preparing download…")
+                }
+                Button("Cancel", action: cancelDownload).disabled(cancelling)
+            } else {
+                Button("Download Qwen 3.6 35B (18 GB)") { Task { await download() } }
+                if let downloadError {
+                    Text(downloadError).foregroundColor(.red).textSelection(.enabled)
+                }
+            }
+            Text("Or run in Terminal:")
                 .font(.callout)
                 .foregroundColor(.secondary)
             HStack(alignment: .top) {
@@ -95,6 +121,62 @@ struct SwiftletServiceSettings: View {
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
         }
         .padding(.leading, labelWidth)
+    }
+
+    struct DownloadProgress: Decodable {
+        let file: String
+        let done: Int
+        let total: Int
+    }
+
+    private func cancelDownload() {
+        guard let installer, installer.isRunning else { return }
+        cancelling = true
+        installer.terminate()
+    }
+
+    private func download() async {
+        guard installer == nil else { return }
+        guard let executable = SwiftletServer.locateTool("swiftlet-repack") else {
+            downloadError = "swiftlet-repack not found. Install Swiftlet with Homebrew."
+            return
+        }
+        let output = (Self.output as NSString).expandingTildeInPath
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = executable
+        process.arguments = ["--from-url", Self.source, "--output", output, "--progress-json"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = pipe
+        installer = process
+        downloadError = nil
+        defer {
+            installer = nil
+            progress = nil
+            cancelling = false
+        }
+        do {
+            try process.run()
+            for try await line in pipe.fileHandleForReading.bytes.lines {
+                if let update = try? JSONDecoder().decode(DownloadProgress.self, from: Data(line.utf8)) {
+                    progress = update
+                } else {
+                    downloadError = line
+                }
+            }
+            process.waitUntilExit()
+            guard !cancelling else { return }
+            guard process.terminationStatus == 0, SwiftletModels.isModel(URL(fileURLWithPath: output)) else {
+                downloadError = downloadError ?? "Download failed. Try again to resume."
+                return
+            }
+            models = SwiftletModels.discover()
+            model = output
+            loadSizes()
+        } catch {
+            if process.isRunning { process.terminate() }
+            downloadError = error.localizedDescription
+        }
     }
 
     private func label(for url: URL) -> String {

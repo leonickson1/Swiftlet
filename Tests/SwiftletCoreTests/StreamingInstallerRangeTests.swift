@@ -97,7 +97,14 @@ import Testing
             let installer = StreamingInstaller(source: .baseURL(server.baseURL), outputDir: out)
             installer.log = { _ in }
             if prefix == "abc" {
+                var updates: [Int] = []
+                installer.onDownloadProgress = { file, done, total in
+                    #expect(file == "model.safetensors")
+                    #expect(total == 6)
+                    updates.append(done)
+                }
                 try installer.install()
+                #expect(updates == [3, 6])
                 let downloaded = try Data(contentsOf: out.appendingPathComponent("model.safetensors"))
                 #expect(downloaded == Data("abcdef".utf8))
                 #expect(SHA256.hash(data: downloaded).map { String(format: "%02x", $0) }.joined() == hash)
