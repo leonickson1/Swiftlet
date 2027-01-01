@@ -36,10 +36,10 @@ import Testing
                 == ["Be brief.", "Review this diff\n\n+added"])
     }
 
-    @Test func emptyOrAbsentStdinBehavesAsBefore() {
-        #expect(buildChatTurns([], stdin: nil) == [defaultChatTurn])
-        #expect(buildChatTurns([], stdin: "") == [defaultChatTurn])
-        #expect(buildChatTurns([], stdin: "   \n\t\n") == [defaultChatTurn])
+    @Test func emptyOrAbsentStdinAddsNothing() {
+        #expect(buildChatTurns([], stdin: nil) == [])
+        #expect(buildChatTurns([], stdin: "") == [])
+        #expect(buildChatTurns([], stdin: "   \n\t\n") == [])
         #expect(buildChatTurns(["Hello"], stdin: nil) == ["Hello"])
         #expect(buildChatTurns(["Hello"], stdin: "") == ["Hello"])
         #expect(buildChatTurns(["Hello"], stdin: "\n") == ["Hello"])
@@ -52,5 +52,38 @@ import Testing
         #expect(throws: InvalidChatStdin()) {
             _ = try decodeChatStdin(Data([0xFF, 0xFE]))
         }
+    }
+
+    @Test func chatLineAppendsAUserTurn() {
+        var messages = [["role": "system", "content": "be brief"]]
+        #expect(handleChatLine("  /etc/hosts ", messages: &messages) == .answer)
+        #expect(messages == [["role": "system", "content": "be brief"],
+                             ["role": "user", "content": "  /etc/hosts "]])
+    }
+
+    @Test func blankChatLineIsIgnored() {
+        var messages = [["role": "user", "content": "hi"]]
+        for line in ["", "   ", "\t"] {
+            #expect(handleChatLine(line, messages: &messages) == .ignore)
+        }
+        #expect(messages == [["role": "user", "content": "hi"]])
+    }
+
+    @Test func resetClearsTheConversationButKeepsTheSystemPrompt() {
+        let system = ["role": "system", "content": "be brief"]
+        var messages = [system, ["role": "user", "content": "hi"], ["role": "assistant", "content": "hello"]]
+        #expect(handleChatLine("/reset", messages: &messages) == .ignore)
+        #expect(messages == [system])
+
+        messages = [["role": "user", "content": "hi"]]
+        #expect(handleChatLine(" /reset ", messages: &messages) == .ignore)
+        #expect(messages == [])
+    }
+
+    @Test func exitCommandAndEndOfInputLeaveTheLoop() {
+        var messages: [[String: String]] = []
+        #expect(handleChatLine("/exit", messages: &messages) == .exit)
+        #expect(handleChatLine(nil, messages: &messages) == .exit)
+        #expect(messages == [])
     }
 }

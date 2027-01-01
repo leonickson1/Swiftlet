@@ -10,8 +10,6 @@ struct InvalidChatStdin: Error, Equatable, CustomStringConvertible {
     var description: String { "stdin is not valid UTF-8" }
 }
 
-let defaultChatTurn = "What is the capital of Spain?"
-
 /// Collect positional turns after the model directory. The caller reads flag values.
 func parseChatTurns(_ arguments: ArraySlice<String>) throws -> [String] {
     var args = arguments.makeIterator()
@@ -46,7 +44,7 @@ func buildChatTurns(_ parsedTurns: [String], stdin: String?) -> [String] {
         piped.removeLast()
     }
     guard !piped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        return parsedTurns.isEmpty ? [defaultChatTurn] : parsedTurns
+        return parsedTurns
     }
     guard !parsedTurns.isEmpty else {
         return [piped]
@@ -54,4 +52,23 @@ func buildChatTurns(_ parsedTurns: [String], stdin: String?) -> [String] {
     var turns = parsedTurns
     turns[turns.count - 1] += "\n\n" + piped
     return turns
+}
+
+enum ChatLineAction: Equatable { case answer, ignore, exit }
+
+/// Apply one line typed in interactive chat to the conversation. Nil is end of input.
+func handleChatLine(_ line: String?, messages: inout [[String: String]]) -> ChatLineAction {
+    guard let line else { return .exit }
+    switch line.trimmingCharacters(in: .whitespacesAndNewlines) {
+    case "":
+        return .ignore
+    case "/exit":
+        return .exit
+    case "/reset":
+        messages.removeAll { $0["role"] != "system" }
+        return .ignore
+    default:
+        messages.append(["role": "user", "content": line])
+        return .answer
+    }
 }

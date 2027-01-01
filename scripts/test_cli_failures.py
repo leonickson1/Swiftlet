@@ -2,10 +2,75 @@
 """Regression checks for CLI diagnostics. Run after `swift build`."""
 import argparse
 import json
+import os
 from pathlib import Path
+import pty
+import select
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
+
+
+TINY_MODEL = Path(__file__).resolve().parents[1] / "fixtures/tiny-model"
+
+
+class TerminalChat:
+    """`swiftlet chat` on a pseudo-terminal, so that it sees an interactive stdin."""
+
+    def __init__(self, *flags):
+        self.flags = flags
+        self.output = ""
+        self.seen = 0
+
+    def __enter__(self):
+        self.terminal, child = pty.openpty()
+        self.process = subprocess.Popen(
+            [str(BIN_DIR / "swiftlet"), "chat", str(TINY_MODEL), "--greedy", *self.flags],
+            stdin=child, stdout=child, stderr=child,
+        )
+        os.close(child)
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        os.close(self.terminal)
+
+    def read(self, deadline):
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out; output so far: {self.output[-2000:]!r}")
+        if select.select([self.terminal], [], [], 0.1)[0]:
+            self.output += os.read(self.terminal, 4096).decode(errors="replace")
+
+    def expect(self, text):
+        deadline = time.monotonic() + 30
+        while (found := self.output.find(text, self.seen)) < 0:
+            self.read(deadline)
+        self.seen = found + len(text)
+
+    def expect_more(self):
+        """Wait until the reply has started to stream."""
+        deadline = time.monotonic() + 30
+        while len(self.output) <= self.seen:
+            self.read(deadline)
+
+    def send(self, text):
+        os.write(self.terminal, text.encode())
+
+    def wait(self):
+        # Keep draining: a full terminal buffer would block the child.
+        deadline = time.monotonic() + 30
+        while self.process.poll() is None:
+            if select.select([self.terminal], [], [], 0.1)[0]:
+                try:
+                    self.output += os.read(self.terminal, 4096).decode(errors="replace")
+                except OSError:
+                    break
+            if time.monotonic() > deadline:
+                break
+        return self.process.wait(timeout=5)
 
 
 class CommandFailures(unittest.TestCase):
@@ -33,8 +98,7 @@ class CommandFailures(unittest.TestCase):
                     self.assertEqual(result.stderr.count(diagnostic), 1, result.stderr)
 
     def test_chat_piped_input_matches_direct_prompt(self):
-        model = Path(__file__).resolve().parents[1] / "fixtures/tiny-model"
-        command = [str(BIN_DIR / "swiftlet"), "chat", str(model), "--greedy", "--max-new", "8"]
+        command = [str(BIN_DIR / "swiftlet"), "chat", str(TINY_MODEL), "--greedy", "--max-new", "8"]
 
         def chat(turns, stdin):
             result = subprocess.run(
@@ -47,12 +111,57 @@ class CommandFailures(unittest.TestCase):
             ([], "What is the capital of France?\n", ["What is the capital of France?"]),
             (["Summarize"], "  café\n", ["Summarize\n\n  café"]),
             (["First", "Review"], "+added\n", ["First", "Review\n\n+added"]),
-            ([], "", ["What is the capital of Spain?"]),
         ]:
             with self.subTest(turns=turns, stdin=stdin):
                 output = chat(turns, stdin)
                 self.assertIn(f">>> {expected[-1]}\n", output)
                 self.assertEqual(output, chat(expected, ""))
+
+    def test_chat_empty_piped_input_asks_nothing(self):
+        for stdin in ("", " \n\t\n"):
+            with self.subTest(stdin=stdin):
+                result = subprocess.run(
+                    [str(BIN_DIR / "swiftlet"), "chat", str(TINY_MODEL)],
+                    input=stdin, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(">>>", result.stdout)
+                self.assertNotIn("[turn]", result.stderr)
+
+    def test_chat_terminal_loop(self):
+        with TerminalChat("--max-new", "8") as chat:
+            chat.expect(">>> ")
+            chat.send("\n")
+            chat.expect(">>> ")
+            for line in ("hi\n", "again\n"):
+                chat.send(line)
+                chat.expect("[turn] prefill")
+                chat.expect(">>> ")
+            chat.send("/reset\n")
+            chat.expect(">>> ")
+            chat.send("/exit\n")
+            self.assertEqual(chat.wait(), 0)
+            self.assertNotIn("capital of Spain", chat.output)
+            self.assertEqual(chat.output.count("[turn] prefill"), 2)
+
+    def test_chat_terminal_end_of_input_exits_cleanly(self):
+        with TerminalChat() as chat:
+            chat.expect(">>> ")
+            chat.send("\x04")
+            self.assertEqual(chat.wait(), 0)
+
+    def test_chat_terminal_interrupt(self):
+        with TerminalChat("--max-new", "100000") as chat:
+            chat.expect(">>> ")
+            for _ in range(2):
+                chat.send("hi\n")
+                chat.expect("hi\r\n")
+                chat.expect_more()
+                chat.process.send_signal(signal.SIGINT)
+                chat.expect("stop: cancelled")
+                chat.expect(">>> ")
+            chat.process.send_signal(signal.SIGINT)
+            self.assertEqual(chat.wait(), -signal.SIGINT)
 
     def test_help_stays_on_stdout(self):
         for executable in ("swiftlet", "swiftlet-repack"):
