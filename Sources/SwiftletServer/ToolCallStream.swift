@@ -1,7 +1,7 @@
 import Foundation
 
 /// Parse once for both streamed deltas and the assembled assistant message.
-/// Only a possible opening tag or a call in progress delays ordinary text.
+/// A partial tag, an unfinished call or a possible separator can delay text.
 struct ToolCallStream {
     enum Part {
         case text(String)
@@ -16,6 +16,10 @@ struct ToolCallStream {
     private var matched = 0
     private(set) var calls: [ChatToolCall] = []
     private(set) var text = ""
+
+    // A newline after a call may separate it from the next call. Hold only
+    // that whitespace until we know whether another valid call follows.
+    private var separator: String?
 
     init(tools: [ChatTool]) { self.tools = tools }
 
@@ -58,6 +62,7 @@ struct ToolCallStream {
             if !inside {
                 emit(body, into: &parts)
             } else if let call = parse(body) {
+                separator = ""
                 parts.append(.call(call, index: calls.count))
                 calls.append(call)
             } else {
@@ -82,14 +87,20 @@ struct ToolCallStream {
         inside = false
         matched = 0
         var parts: [Part] = []
-        emit(tail, into: &parts)
+        emit(tail, into: &parts, final: true)
         return parts
     }
 
-    private mutating func emit(_ value: String, into parts: inout [Part]) {
-        if !value.isEmpty {
-            text += value
-            parts.append(.text(value))
+    private mutating func emit(_ value: String, into parts: inout [Part], final: Bool = false) {
+        if !final, separator != nil, value.unicodeScalars.allSatisfy(\.properties.isWhitespace) {
+            separator?.append(value)
+            return
+        }
+        let delta = (separator ?? "") + value
+        separator = nil
+        if !delta.isEmpty {
+            text += delta
+            parts.append(.text(delta))
         }
     }
 

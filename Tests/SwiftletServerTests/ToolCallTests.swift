@@ -130,6 +130,28 @@ import SwiftletCore
         }
     }
 
+    @Test func onlyWhitespaceBetweenValidCallsIsSkipped() throws {
+        let enabled = try request().activeTools
+        for (suffix, expected) in [
+            (qwenCall, ""),
+            ("", " \r\n\t"),
+            ("after", " \r\n\tafter"),
+            ("after " + qwenCall, " \r\n\tafter "),
+            (" \u{301}" + qwenCall, " \r\n\t \u{301}"),
+            ("<tool_call>bad</tool_call>", " \r\n\t<tool_call>bad</tool_call>"),
+            ("<tool_", " \r\n\t<tool_"),
+        ] {
+            var stream = ToolCallStream(tools: enabled)
+            var text = ""
+            for c in jsonCall + " \r\n\t" + suffix {
+                for case .text(let delta) in stream.consume(String(c)) { text += delta }
+            }
+            for case .text(let delta) in stream.finish() { text += delta }
+            #expect(stream.text == expected)
+            #expect(text == expected)
+        }
+    }
+
     @Test func qwenBooleansRespectTheDeclaredType() throws {
         let enabled = try request().activeTools
         for (value, expected) in [("True", true), ("False", false)] {
@@ -190,7 +212,8 @@ import SwiftletCore
 
     @Test func wirePayloadsHaveIndexesOnlyInStreamingDeltas() throws {
         var stream = ToolCallStream(tools: try request().activeTools)
-        _ = stream.consume(jsonCall + jsonCall)
+        _ = stream.consume(jsonCall + "\n" + jsonCall)
+        _ = stream.finish()
         try #require(stream.calls.count == 2)
         let full = completionPayload(
             id: "answer", text: stream.text, delta: nil, finish: "tool_calls",
