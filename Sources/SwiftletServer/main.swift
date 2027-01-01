@@ -127,6 +127,59 @@ struct ChatRequest: Decodable {
     // Decoded leniently so a non-integer value can be refused by its own
     // name instead of failing the whole body as "malformed request".
     let seed: SeedField?
+    // Unsupported OpenAI fields: decoded leniently like `seed` so a value this
+    // server cannot honour — including one of the wrong type — is refused by
+    // its own name rather than silently dropped or rejected as malformed.
+    let response_format: UnsupportedFieldValue?
+    let logprobs: UnsupportedFieldValue?
+    let top_logprobs: UnsupportedFieldValue?
+    let logit_bias: UnsupportedFieldValue?
+}
+
+/// Inspect only the top level and response_format.type. Nested schemas and
+/// bias values cannot affect whether these fields are supported.
+enum UnsupportedFieldValue: Decodable, Sendable {
+    case bool(Bool)
+    case int(Int64)
+    case object(keys: [String], type: String?)
+    case other(String)
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? c.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? c.decode(Double.self) {
+            self = .other(String(d))
+        } else if let s = try? c.decode(String.self) {
+            self = .other("\"\(s)\"")
+        } else if let array = try? decoder.unkeyedContainer() {
+            self = .other(array.isAtEnd ? "[]" : "an array")
+        } else if let object = try? decoder.container(keyedBy: Key.self) {
+            let type = try? object.decode(String.self, forKey: Key(stringValue: "type"))
+            self = .object(keys: object.allKeys.map(\.stringValue), type: type)
+        } else {
+            // JSON numbers can exceed Double's range. Still refuse by field name.
+            self = .other("an out-of-range number")
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .bool(let b): return String(b)
+        case .int(let i): return String(i)
+        case .object(let keys, _): return keys.isEmpty ? "{}" : "an object"
+        case .other(let description): return description
+        }
+    }
 }
 
 /// `seed` as it arrived: the value when it is a JSON integer (null reads as
@@ -466,6 +519,80 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     return request.max_tokens ?? request.max_completion_tokens ?? RequestLimits.defaultMaxNew
 }
 
+/// Refuses OpenAI request fields this server cannot honour (`response_format`,
+/// `logprobs`, `top_logprobs`, `logit_bias`) unless they ask for nothing.
+/// Decided alongside `requestedMaxNew`, before the prompt is rendered or a
+/// streaming 200 head goes on the wire.
+@Sendable func refuseUnsupportedFields(_ request: ChatRequest) throws {
+    switch request.response_format {
+    case nil:
+        break
+    case .object(["type"], "text"):
+        break
+    case .object(let keys, let type):
+        let got: String
+        if keys.isEmpty {
+            got = "{}"
+        } else if let type {
+            if type == "text" {
+                let extra = keys.filter { $0 != "type" }.sorted().joined(separator: ", ")
+                got = "{\"type\": \"text\"} with extra keys (\(extra))"
+            } else {
+                got = "type \"\(type)\""
+            }
+        } else {
+            got = "an object"
+        }
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "response_format must be {\"type\": \"text\"}, got \(got)",
+            param: "response_format")
+    case .some(let value):
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "response_format must be {\"type\": \"text\"}, got \(value.summary)",
+            param: "response_format")
+    }
+
+    switch request.logprobs {
+    case nil, .bool(false):
+        break
+    case .some(let value):
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "logprobs must be false, got \(value.summary)",
+            param: "logprobs")
+    }
+
+    switch request.top_logprobs {
+    case nil, .int(0):
+        break
+    case .some(let value):
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "top_logprobs must be 0, got \(value.summary)",
+            param: "top_logprobs")
+    }
+
+    switch request.logit_bias {
+    case nil:
+        break
+    case .object([], _):
+        break
+    case .object(let keys, _):
+        let entries = keys.count == 1 ? "1 entry" : "\(keys.count) entries"
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "logit_bias must be {}, got an object with \(entries)",
+            param: "logit_bias")
+    case .some(let value):
+        throw RequestRefusal(
+            status: .badRequest,
+            description: "logit_bias must be {}, got \(value.summary)",
+            param: "logit_bias")
+    }
+}
+
 /// The sampler seed a request asks for: nil when absent or JSON null, the
 /// integer reinterpreted as the session's UInt64 seed otherwise. A value that
 /// is not a JSON integer is refused by the field's name — a seed the sampler
@@ -758,6 +885,7 @@ final class HTTPHandler: ChannelInboundHandler {
         let seed: UInt64?
         do {
             request = try JSONDecoder().decode(ChatRequest.self, from: data)
+            try refuseUnsupportedFields(request)
             prompt = try request.prompt(foldDeveloperRole: foldDeveloperRole)
             maxNew = try requestedMaxNew(request)
             seed = try requestedSeed(request)
