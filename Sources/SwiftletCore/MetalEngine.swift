@@ -253,7 +253,7 @@ public final class MetalEngine {
             // Needs 4-byte-aligned rows (qpack blobs and resident buffers are).
             // SWIFTLET_NO_FAST_GEMV=1 forces the scalar kernel (A/B debugging).
             let aligned = (lin.wOff + wExtra) % 4 == 0
-            let fastName: String? = !Self.fastGemvEnabled || !aligned ? nil
+            let fastName: String? = gemvOrdered || !Self.fastGemvEnabled || !aligned ? nil
                 : lin.bits == 4 && lin.groupSize % 8 == 0 ? "gemv_affine_fast"
                 : lin.bits == 8 && lin.groupSize % 4 == 0 ? "gemv_affine_fast8"
                 : nil
@@ -279,7 +279,8 @@ public final class MetalEngine {
                 )
                 return
             }
-            let pipe = try pipeline("gemv_affine")
+            let pipe = try pipeline(!gemvOrdered ? "gemv_affine"
+                : "gemv_affine_ordered" + (orderedWordSuffix(lin, aligned: aligned) ?? ""))
             enc.setComputePipelineState(pipe)
             var p = GemvParams(
                 wOff: UInt64(lin.wOff + wExtra), sOff: UInt64(lin.sOff + sExtra),
@@ -299,7 +300,7 @@ public final class MetalEngine {
                 threadsPerThreadgroup: MTLSize(width: min(64, outDim), height: 1, depth: 1)
             )
         } else {
-            let pipe = try pipeline("gemv_plain")
+            let pipe = try pipeline(gemvOrdered ? "gemv_plain_ordered" : "gemv_plain")
             enc.setComputePipelineState(pipe)
             var p = GemvPlainParams(
                 wOff: UInt64(lin.wOff + wExtra),
@@ -332,7 +333,8 @@ public final class MetalEngine {
     /// A/B switch: SWIFTLET_GEMV_BLOCKS=1 runs token-batched GEMVs on 8x8
     /// SIMD-group matrices (gemm_block_*). They add in another order than
     /// the single-token kernels, so prefill then matches decode to float
-    /// rounding, not bit for bit. Off by default for that reason. Rounding
+    /// rounding, not bit for bit unless gemvOrdered is also on. Off by
+    /// default for that reason. Rounding
     /// can settle a tie between two experts the other way, and a token after
     /// it can then differ (Qwen4-35B, layer 5: 8th and 9th expert 5e-7 apart).
     static let gemvBlocksEnabled =
@@ -340,6 +342,27 @@ public final class MetalEngine {
 
     /// Per-engine copy of the switch (tests and benchmarks flip it).
     var gemvBlocks = MetalEngine.gemvBlocksEnabled
+
+    /// A/B switch: SWIFTLET_GEMV_ORDERED=1 makes single-token, short-batch
+    /// and multi-projection GEMVs use one fma per input, in input order,
+    /// matching the block kernels' accumulation on the tested Apple GPUs.
+    /// Both paths explicitly fuse dequantization too. Decode's own bits
+    /// change, so this stays opt-in independently of the block switch.
+    static let gemvOrderedEnabled =
+        ProcessInfo.processInfo.environment["SWIFTLET_GEMV_ORDERED"] == "1"
+
+    /// Per-engine copy of the switch (tests and benchmarks flip it).
+    var gemvOrdered = MetalEngine.gemvOrderedEnabled
+
+    /// Whether the ordered kernels that load four words at a time can read a
+    /// tensor; the others load bytes.
+    private static func orderedLoadsWords(bits: Int, groupSize: Int) -> Bool {
+        fastGemvEnabled && (bits == 4 || bits == 8) && groupSize % (4 * 32 / bits) == 0
+    }
+
+    private func orderedWordSuffix(_ lin: MetalShardStore.GPULinear, aligned: Bool) -> String? {
+        aligned && Self.orderedLoadsWords(bits: lin.bits, groupSize: lin.groupSize) ? "_q\(lin.bits)" : nil
+    }
 
     /// Shorter slot tables stay on the tiles: a block takes eight tokens at
     /// a time, and on an M1 the two are level at four (2048 -> 512).
@@ -432,7 +455,7 @@ public final class MetalEngine {
                 // Same kernel selection as encodeGemv: cooperative fast path
                 // when rows are 4-byte aligned, scalar fallback otherwise.
                 let aligned = (lin.wOff + wExtra) % 4 == 0
-                let fastName: String? = !Self.fastGemvEnabled || !aligned ? nil
+                let fastName: String? = gemvOrdered || !Self.fastGemvEnabled || !aligned ? nil
                     : lin.bits == 4 && lin.groupSize % 8 == 0 ? "gemv_affine_fast_batch"
                     : lin.bits == 8 && lin.groupSize % 4 == 0 ? "gemv_affine_fast8_batch"
                     : nil
@@ -443,7 +466,8 @@ public final class MetalEngine {
                         + "_r\($0.rows)t\($0.tokens)"
                 }
                 let block = gemvBlockKernel(lin, wOff: lin.wOff + wExtra, slots: n)
-                let kernel = block ?? name ?? fastName ?? "gemv_affine_batch"
+                let kernel = block ?? (gemvOrdered ? "gemv_affine_ordered_batch" + (orderedWordSuffix(lin, aligned: aligned) ?? "")
+                                       : name ?? fastName ?? "gemv_affine_batch")
                 gemvBatchKernelObserver?(kernel)
                 enc.setComputePipelineState(try pipeline(kernel))
                 var p = GemvParams(
@@ -487,8 +511,9 @@ public final class MetalEngine {
                 }
             } else {
                 let block = gemvBlockKernel(lin, wOff: lin.wOff + wExtra, slots: n)
-                gemvBatchKernelObserver?(block ?? "gemv_plain_batch")
-                enc.setComputePipelineState(try pipeline(block ?? "gemv_plain_batch"))
+                let kernel = block ?? (gemvOrdered ? "gemv_plain_ordered_batch" : "gemv_plain_batch")
+                gemvBatchKernelObserver?(kernel)
+                enc.setComputePipelineState(try pipeline(kernel))
                 var p = GemvPlainParams(
                     wOff: UInt64(lin.wOff + wExtra),
                     outDim: UInt32(outDim), inDim: UInt32(lin.inDim),
@@ -1059,7 +1084,9 @@ public final class MetalEngine {
         var groups: [MultiGemvShape: [GemvJob]] = [:]
         var order: [MultiGemvShape] = []
         for job in jobs {
-            guard batch, let shape = Self.multiGemvShape(job) else {
+            guard batch, let shape = Self.multiGemvShape(job),
+                  !gemvOrdered || Self.orderedLoadsWords(bits: shape.bits, groupSize: shape.groupSize)
+            else {
                 try encodeGemv(enc, job.lin, rows: job.rows, x: x, xOff: job.xOff, y: y, yOff: job.yOff)
                 continue
             }
@@ -1092,7 +1119,8 @@ public final class MetalEngine {
         _ enc: MTLComputeCommandEncoder, _ jobs: [GemvJob], shape: MultiGemvShape,
         x: MTLBuffer, y: MTLBuffer
     ) throws {
-        enc.setComputePipelineState(try pipeline("gemv_affine_fast_multi"))
+        enc.setComputePipelineState(try pipeline(
+            gemvOrdered ? "gemv_affine_ordered_multi_q\(shape.bits)" : "gemv_affine_fast_multi"))
         var slices: [GemvSliceParams] = []
         slices.reserveCapacity(jobs.count)
         var rows = 0
@@ -1114,10 +1142,17 @@ public final class MetalEngine {
         for i in 0..<Self.maxGemvSlices {
             enc.setBuffer(jobs[min(i, jobs.count - 1)].lin.wBuffer, offset: 0, index: 4 + i)
         }
-        dispatchThreads(
-            enc, threads: MTLSize(width: 32, height: rows, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
-        )
+        if gemvOrdered {
+            // One lane per output; slices may share a simdgroup because the
+            // ordered path has no cross-lane sums or barriers.
+            dispatchThreads(
+                enc, threads: MTLSize(width: rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(64, rows), height: 1, depth: 1))
+        } else {
+            dispatchThreads(
+                enc, threads: MTLSize(width: 32, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
     }
 
     func encodeSiluMul(
@@ -1143,8 +1178,8 @@ public final class MetalEngine {
         outDim: Int, inDim: Int, groupSize: Int, bits: Int, scalesType: ScalesType,
         useFast: Bool = false
     ) throws -> [Float] {
-        let pipe = try pipeline(
-            useFast ? (bits == 4 ? "gemv_affine_fast" : "gemv_affine_fast8") : "gemv_affine")
+        let pipe = try pipeline(gemvOrdered ? "gemv_affine_ordered"
+            : useFast ? (bits == 4 ? "gemv_affine_fast" : "gemv_affine_fast8") : "gemv_affine")
         var params = GemvParams(
             outDim: UInt32(outDim), inDim: UInt32(inDim),
             groupSize: UInt32(groupSize), bits: UInt32(bits),
@@ -1161,7 +1196,7 @@ public final class MetalEngine {
         enc.setBuffer(makeBuffer(biases), offset: 0, index: 3)
         enc.setBuffer(yBuf, offset: 0, index: 4)
         enc.setBytes(&params, length: MemoryLayout<GemvParams>.stride, index: 5)
-        if useFast {
+        if useFast && !gemvOrdered {
             enc.dispatchThreads(
                 MTLSize(width: 32, height: outDim, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)

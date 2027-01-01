@@ -218,6 +218,7 @@ struct MetalKernelTests {
             enc.endEncoding()
             cb.commit()
             cb.waitUntilCompleted()
+            #expect(cb.status == .completed, "\(label): \(String(describing: cb.error))")
             let y = Array(UnsafeBufferPointer(
                 start: yBuf.contents().bindMemory(to: Float.self, capacity: yFloats),
                 count: yFloats))
@@ -234,6 +235,8 @@ struct MetalKernelTests {
         }
         #expect(perToken.dispatches == tokens, "\(label): per-token dispatch count")
         #expect(batched.dispatches == expectedBatchDispatches, "\(label): batched dispatch count")
+        #expect(slots.allSatisfy { s in perToken.y[s.yOff..<s.yOff + O].contains { $0 != 0 } },
+                "\(label): a token wrote nothing")
         #expect(perToken.y.map(\.bitPattern) == batched.y.map(\.bitPattern),
                 "\(label): batched GEMV diverges bitwise from per-token dispatches")
     }
@@ -258,6 +261,7 @@ struct MetalKernelTests {
     /// test holds under SWIFTLET_GEMV_BLOCKS=1 too.
     @Test func gemvTilesMatchPerTokenBitwise() throws {
         let engine = try MetalEngine()
+        engine.gemvOrdered = false
         engine.gemvBlocks = false
         for bits in [4, 8] {
             for scalesType: UInt32 in [0, 1, 2] {
@@ -348,6 +352,7 @@ struct MetalKernelTests {
     /// with the switch off nothing changes.
     @Test func gemvBlocksLeaveOtherShapesAlone() throws {
         let engine = try MetalEngine()
+        engine.gemvOrdered = false
         let fromEnvironment = ProcessInfo.processInfo.environment["SWIFTLET_GEMV_BLOCKS"] == "1"
         #expect(engine.gemvBlocks == fromEnvironment, "the block kernels are opt-in")
         var names: [String] = []
