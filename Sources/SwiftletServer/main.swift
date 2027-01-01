@@ -8,7 +8,7 @@ import SwiftletCore
 // TurboFieldfare's). One warm model, requests serialized. No auth/TLS: keep it
 // on 127.0.0.1.
 //
-//   swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]
+//   swiftlet-server --model <dir> [--model-name <id>] [--port 8080] [--cache-gb 2]
 
 /// Message content per the OpenAI Chat Completions spec: a plain string, an
 /// array of parts ([{type:"text",text:"..."}]), or null on tool-call turns.
@@ -229,7 +229,10 @@ func numericFlag<T: LosslessStringConvertible & Comparable>(
     }
 }
 let usage = """
-    usage: swiftlet-server --model <dir> [--port 8080] [--cache-gb 2]
+    usage: swiftlet-server --model <dir> [--model-name <id>] [--port 8080] [--cache-gb 2]
+
+    --model-name sets the id in /v1/models and chat responses.
+    It defaults to the model directory name without a trailing .qpack.
 
     exit codes: 2 usage; a model that fails to open exits by kind, one stderr line naming it:
     \([StartupFailure.container(""), .config(""), .resource(""), .backend("")]
@@ -296,12 +299,7 @@ FileHandle.standardError.write(Data(String(
     format: "memory-pressure source registered (warning/critical shrink the expert cache to %.2f GB, normal restores %.2f GB)\n",
     min(SwiftletSession.pressureShrinkGB, session.cacheBudgetGB), session.cacheBudgetGB
 ).utf8))
-let modelName: String = {
-    let configURL = modelURL.appendingPathComponent("config.json")
-    if let cfg = try? JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any],
-       let t = cfg["model_type"] as? String { return t }
-    return "swiftlet"
-}()
+let modelName = servedModelID(for: modelURL, override: flag("--model-name"))
 // OpenAI SDKs now send system prompts as the `developer` role. A chat template
 // whose source never names that role silently drops the message or renders a
 // role the model never saw; for those checkpoints developer messages are

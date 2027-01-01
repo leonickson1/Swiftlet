@@ -96,6 +96,14 @@ import SwiftletCore
         #expect(run.status == 0)
         #expect(run.stderr.isEmpty)
         expectUsage(run.stdout)
+        #expect(run.stdout.contains("--model-name <id>"))
+    }
+
+    @Test func emptyModelNameFailsBeforeLoadingTheModel() throws {
+        let run = try run(["--model", "missing.qpack", "--model-name", ""])
+        #expect(run.status == 2)
+        #expect(run.stdout.isEmpty)
+        #expect(run.stderr == "missing value for --model-name\n")
     }
 
     private func expectUsage(_ text: String) {
