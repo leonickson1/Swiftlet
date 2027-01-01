@@ -20,6 +20,7 @@ swiftlet-server --model "$MODEL" --port 8080 --cache-gb 2
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--model` | Required | Directory containing the model and tokenizer. |
+| `--model-name` | Directory name without `.qpack` | ID reported by `/v1/models` and in every chat response. A blank value exits with status 2. |
 | `--port` | `8080` | Integer from 1 through 65535. |
 | `--cache-gb` | `2` | Expert cache budget in GiB. Accepts a positive number up to 8e9. Other weights and the KV cache also use memory. |
 
@@ -88,7 +89,7 @@ do not enforce a grammar.
 curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen3_5_moe",
+    "model": "qwen3.6-35b",
     "messages": [{"role":"user","content":"Return only a JSON object with keys a and b, both set to 1. No code fence."}],
     "temperature": 0, "max_completion_tokens": 48,
     "presence_penalty": 0, "frequency_penalty": 0,
@@ -177,7 +178,7 @@ Use `-N` to turn off curl's output buffering.
 curl -fsS -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen3_5_moe",
+    "model": "qwen3.6-35b",
     "messages": [{"role":"user","content":"Reply with just the word violet."}],
     "stream": true, "temperature": 0, "max_tokens": 16
   }'
