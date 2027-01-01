@@ -54,9 +54,25 @@ func buildChatTurns(_ parsedTurns: [String], stdin: String?) -> [String] {
     return turns
 }
 
+/// Read one turn: a line, or the lines between two `"""` lines. Nil is end of input.
+func readChatTurn(_ readLine: (_ prompt: String) -> String?) -> String? {
+    // Only at the start of a line: pasted Python has indented ones of its own.
+    func isDelimiter(_ line: String) -> Bool {
+        line.hasPrefix("\"\"\"") && line.dropFirst(3).allSatisfy(\.isWhitespace)
+    }
+    guard let first = readLine(">>> ") else { return nil }
+    guard isDelimiter(first) else { return first }
+    var block: [String] = []
+    while let line = readLine("... ") {
+        if isDelimiter(line) { return block.joined(separator: "\n") }
+        block.append(line)
+    }
+    return nil
+}
+
 enum ChatLineAction: Equatable { case answer, ignore, exit }
 
-/// Apply one line typed in interactive chat to the conversation. Nil is end of input.
+/// Apply one turn typed in interactive chat to the conversation. Nil is end of input.
 func handleChatLine(_ line: String?, messages: inout [[String: String]]) -> ChatLineAction {
     guard let line else { return .exit }
     switch line.trimmingCharacters(in: .whitespacesAndNewlines) {

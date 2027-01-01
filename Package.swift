@@ -26,7 +26,9 @@ let package = Package(
             ],
             resources: [.copy("Kernels.metal.txt")]
         ),
-        .executableTarget(name: "SwiftletCLI", dependencies: ["SwiftletCore"]),
+        // libedit from the macOS SDK: line editing for `swiftlet chat`.
+        .systemLibrary(name: "CEditline"),
+        .executableTarget(name: "SwiftletCLI", dependencies: ["SwiftletCore", "CEditline"]),
         .executableTarget(name: "SwiftletRepack", dependencies: ["SwiftletCore"]),
         .executableTarget(
             name: "SwiftletServer",
