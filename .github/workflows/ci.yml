@@ -55,3 +55,33 @@ jobs:
 
       - name: swift build -c release
         run: swift build -c release
+
+  chat:
+    name: Swiftlet Chat (macOS 15 arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          xcodebuild -version
+
+      - name: Cache Chat packages
+        uses: actions/cache@v6
+        with:
+          path: .chat-packages
+          key: ${{ runner.os }}-${{ runner.arch }}-chat-${{ hashFiles('SwiftletChat/macai.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: Build Swiftlet Chat and run unit tests
+        run: |
+          args=(
+            -project SwiftletChat/macai.xcodeproj
+            -scheme macai
+            -destination 'platform=macOS'
+            -clonedSourcePackagesDirPath "$PWD/.chat-packages"
+            CODE_SIGNING_ALLOWED=NO
+          )
+          xcodebuild "${args[@]}" build
+          xcodebuild "${args[@]}" test -skip-testing:macaiUITests
