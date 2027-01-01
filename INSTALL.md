@@ -335,7 +335,9 @@ Leave that tab alone and open a second tab for everything below.
 
 ### curl
 
-Check which model id the server reports:
+The server reports the model directory name without its final `.qpack`.
+The command above serves `qwen3.6-35b`. Add `--model-name local-35b` at
+startup to use `local-35b` in the model list and chat responses.
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/models | python3 -m json.tool

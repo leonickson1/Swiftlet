@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SwiftletServer
 
@@ -5,6 +6,7 @@ import Testing
     @Test func acceptsKnownFlagsAndValuesInAnyOrder() throws {
         try validateServerFlags(["--cache-gb", "4", "--model", "my models/local.qpack", "--port", "9000"])
         try validateServerFlags(["--model", "./--model"])
+        try validateServerFlags(["--model-name", "team/checkpoint", "--model", "local.qpack"])
         try validateServerFlags([])
     }
 
@@ -22,6 +24,28 @@ import Testing
         #expect(throws: ServerArgumentError.missingValue("--model")) {
             try validateServerFlags(["--model", "--port", "9000"])
         }
+    }
+
+    @Test(arguments: ["", " \t"])
+    func blankModelNameIsRejected(name: String) {
+        #expect(throws: ServerArgumentError.missingValue("--model-name")) {
+            try validateServerFlags(["--model-name", name])
+        }
+    }
+
+    @Test func modelIDStripsOnlyTheFinalQpackSuffix() {
+        func id(_ path: String) -> String {
+            servedModelID(for: URL(fileURLWithPath: path), override: nil)
+        }
+        #expect(id("/models/qwen3.6-35b.qpack/") == "qwen3.6-35b")
+        #expect(id("local.qpack.qpack") == "local.qpack")
+        #expect(id("local.qpack.backup") == "local.qpack.backup")
+        #expect(id("models/.qpack") == ".qpack")
+    }
+
+    @Test func explicitIDIsUsedVerbatim() {
+        let directory = URL(fileURLWithPath: "local.qpack")
+        #expect(servedModelID(for: directory, override: "team/other.qpack") == "team/other.qpack")
     }
 
     @Test func unknownFlagCannotBeSwallowedAsAValue() {
