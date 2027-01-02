@@ -41,6 +41,149 @@ inline float load_scale(device const uchar *p, ulong base, uint idx, uint t) {
     return as_type<float>(uint(u) << 16);
 }
 
+// Shared by the ordered row and the block loader: dequantization is one
+// rounded fma in both, regardless of the caller's default math mode.
+inline float gemv_dequantize(float scale, uint code, float bias) {
+    return fma(scale, float(code), bias);
+}
+
+// One lane owns an output row. Parallelism is across rows, never across a
+// row's inputs: the accumulator survives every word and group boundary.
+// Byte loads keep the same order for unaligned checkpoint tensors too.
+inline float gemv_affine_ordered_row(
+    device const float *x, device const uchar *w,
+    device const uchar *scales, device const uchar *biases,
+    GemvParams p, uint row)
+{
+#pragma METAL fp math_mode(safe)
+    const uint perWord = 32 / p.bits, mask = (1u << p.bits) - 1u;
+    const uint groups = p.inDim / p.groupSize;
+    const ulong rowBase = p.wOff + ulong(row) * (p.inDim / perWord) * 4;
+    float acc = 0;
+    for (uint g = 0; g < groups; ++g) {
+        const uint gi = row * groups + g;
+        const float s = load_scale(scales, p.sOff, gi, p.scalesType);
+        const float b = load_scale(biases, p.bOff, gi, p.scalesType);
+        for (uint i = 0; i < p.groupSize; i += perWord) {
+            const uint k = g * p.groupSize + i;
+            uint word = load_u32(w, rowBase + ulong(k / perWord) * 4);
+            for (uint j = 0; j < perWord; ++j) {
+                const float weight = gemv_dequantize(s, word & mask, b);
+                acc = fma(x[p.xOff + k + j], weight, acc);
+                word >>= p.bits;
+            }
+        }
+    }
+    return acc;
+}
+
+kernel void gemv_affine_ordered(
+    device const float *x       [[buffer(0)]],
+    device const uchar *w       [[buffer(1)]],
+    device const uchar *scales  [[buffer(2)]],
+    device const uchar *biases  [[buffer(3)]],
+    device float       *y       [[buffer(4)]],
+    constant GemvParams &p      [[buffer(5)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row < p.outDim) y[p.yOff + row] = gemv_affine_ordered_row(x, w, scales, biases, p, row);
+}
+
+kernel void gemv_affine_ordered_batch(
+    device const float *x       [[buffer(0)]],
+    device const uchar *w       [[buffer(1)]],
+    device const uchar *scales  [[buffer(2)]],
+    device const uchar *biases  [[buffer(3)]],
+    device float       *y       [[buffer(4)]],
+    constant GemvParams &p      [[buffer(5)]],
+    constant uint2 *offs        [[buffer(6)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    if (tpg.x >= p.outDim) return;
+    GemvParams slot = p;
+    slot.xOff = offs[tpg.y].x;
+    slot.yOff = offs[tpg.y].y;
+    y[slot.yOff + tpg.x] = gemv_affine_ordered_row(x, w, scales, biases, slot, tpg.x);
+}
+
+inline float load_scale_aligned(device const uchar *p, ulong off, uint t) {
+    device const ushort *u = (device const ushort *)(p + off);
+    if (t == 0) return as_type<float>(uint(u[0]) | (uint(u[1]) << 16));
+    return t == 1 ? float(as_type<half>(u[0])) : as_type<float>(uint(u[0]) << 16);
+}
+
+// The same sums for 4-byte-aligned rows, four words per load: four codes are
+// dequantized together, then added one by one in input order.
+template <uint BITS>
+inline float gemv_affine_ordered_words(
+    device const float *x, device const uchar *w,
+    device const uchar *scales, device const uchar *biases,
+    GemvParams p, uint row)
+{
+#pragma METAL fp math_mode(safe)
+    constexpr uint perWord = 32 / BITS, mask = (1u << BITS) - 1;
+    const uint groups = p.inDim / p.groupSize, loads = p.groupSize / perWord / 4;
+    const ulong scaleSize = p.scalesType == 0 ? 4 : 2;
+    device const packed_uint4 *wr = (device const packed_uint4 *)(w + p.wOff + ulong(row) * (p.inDim / perWord) * 4);
+    device const packed_float4 *xr = (device const packed_float4 *)(x + p.xOff);
+    float acc = 0;
+    for (uint g = 0; g < groups; ++g) {
+        const ulong at = ulong(row * groups + g) * scaleSize;
+        const float4 s = load_scale_aligned(scales, p.sOff + at, p.scalesType);
+        const float4 b = load_scale_aligned(biases, p.bOff + at, p.scalesType);
+        for (uint i = 0; i < loads; ++i) {
+            const uint4 four = uint4(*wr++);
+            #pragma unroll
+            for (uint j = 0; j < 4 * perWord; j += 4) {
+                const uint4 shift = (uint4(0, 1, 2, 3) + j % perWord) * BITS;
+                const float4 weight = fma(s, float4((uint4(four[j / perWord]) >> shift) & mask), b);
+                const float4 in = float4(*xr++);
+                acc = fma(in.x, weight.x, acc);
+                acc = fma(in.y, weight.y, acc);
+                acc = fma(in.z, weight.z, acc);
+                acc = fma(in.w, weight.w, acc);
+            }
+        }
+    }
+    return acc;
+}
+
+template <uint BITS>
+kernel void gemv_affine_ordered_q(
+    device const float *x       [[buffer(0)]],
+    device const uchar *w       [[buffer(1)]],
+    device const uchar *scales  [[buffer(2)]],
+    device const uchar *biases  [[buffer(3)]],
+    device float       *y       [[buffer(4)]],
+    constant GemvParams &p      [[buffer(5)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row < p.outDim) y[p.yOff + row] = gemv_affine_ordered_words<BITS>(x, w, scales, biases, p, row);
+}
+
+template <uint BITS>
+kernel void gemv_affine_ordered_batch_q(
+    device const float *x       [[buffer(0)]],
+    device const uchar *w       [[buffer(1)]],
+    device const uchar *scales  [[buffer(2)]],
+    device const uchar *biases  [[buffer(3)]],
+    device float       *y       [[buffer(4)]],
+    constant GemvParams &p      [[buffer(5)]],
+    constant uint2 *offs        [[buffer(6)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    if (tpg.x >= p.outDim) return;
+    GemvParams slot = p;
+    slot.xOff = offs[tpg.y].x;
+    slot.yOff = offs[tpg.y].y;
+    y[slot.yOff + tpg.x] = gemv_affine_ordered_words<BITS>(x, w, scales, biases, slot, tpg.x);
+}
+
+template [[host_name("gemv_affine_ordered_q4")]] kernel decltype(gemv_affine_ordered_q<4>) gemv_affine_ordered_q<4>;
+template [[host_name("gemv_affine_ordered_q8")]] kernel decltype(gemv_affine_ordered_q<8>) gemv_affine_ordered_q<8>;
+template [[host_name("gemv_affine_ordered_batch_q4")]] kernel decltype(gemv_affine_ordered_batch_q<4>) gemv_affine_ordered_batch_q<4>;
+template [[host_name("gemv_affine_ordered_batch_q8")]] kernel decltype(gemv_affine_ordered_batch_q<8>) gemv_affine_ordered_batch_q<8>;
+
 kernel void gemv_affine(
     device const float *x       [[buffer(0)]],
     device const uchar *w       [[buffer(1)]],
@@ -90,6 +233,43 @@ struct GemvPlainParams {
     uint yOff;
     uint xOff;
 };
+
+inline float gemv_plain_ordered_row(
+    device const float *x, device const uchar *w, GemvPlainParams p, uint row)
+{
+#pragma METAL fp math_mode(safe)
+    const uint size = p.dtype == 0 ? 4 : 2;
+    const ulong base = p.wOff + ulong(row) * p.inDim * size;
+    float acc = 0;
+    for (uint k = 0; k < p.inDim; ++k)
+        acc = fma(x[p.xOff + k], load_scale(w, base, k, p.dtype), acc);
+    return acc;
+}
+
+kernel void gemv_plain_ordered(
+    device const float *x        [[buffer(0)]],
+    device const uchar *w        [[buffer(1)]],
+    device float       *y        [[buffer(2)]],
+    constant GemvPlainParams &p  [[buffer(3)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row < p.outDim) y[p.yOff + row] = gemv_plain_ordered_row(x, w, p, row);
+}
+
+kernel void gemv_plain_ordered_batch(
+    device const float *x        [[buffer(0)]],
+    device const uchar *w        [[buffer(1)]],
+    device float       *y        [[buffer(2)]],
+    constant GemvPlainParams &p  [[buffer(3)]],
+    constant uint2 *offs         [[buffer(4)]],
+    uint2 tpg [[thread_position_in_grid]])
+{
+    if (tpg.x >= p.outDim) return;
+    GemvPlainParams slot = p;
+    slot.xOff = offs[tpg.y].x;
+    slot.yOff = offs[tpg.y].y;
+    y[slot.yOff + tpg.x] = gemv_plain_ordered_row(x, w, slot, tpg.x);
+}
 
 kernel void gemv_plain(
     device const float *x        [[buffer(0)]],
@@ -378,6 +558,50 @@ kernel void gemv_affine_fast_multi(
     acc = simd_sum(acc);
     if (lane == 0) y[sl[z].yOff + row] = acc;
 }
+
+/// gemv_affine_fast_multi's slices with one lane per output row, summed in
+/// input order.
+template <uint BITS>
+kernel void gemv_affine_ordered_multi_q(
+    device const float *x      [[buffer(0)]],
+    device float       *y      [[buffer(1)]],
+    constant GemvSlice *sl     [[buffer(2)]],
+    constant uint4     &shape  [[buffer(3)]],   // (inDim, groupSize, bits | scalesType << 8, slices)
+    device const uchar *s0  [[buffer(4)]],  device const uchar *s1  [[buffer(5)]],
+    device const uchar *s2  [[buffer(6)]],  device const uchar *s3  [[buffer(7)]],
+    device const uchar *s4  [[buffer(8)]],  device const uchar *s5  [[buffer(9)]],
+    device const uchar *s6  [[buffer(10)]],  device const uchar *s7  [[buffer(11)]],
+    device const uchar *s8  [[buffer(12)]],  device const uchar *s9  [[buffer(13)]],
+    device const uchar *s10 [[buffer(14)]],  device const uchar *s11 [[buffer(15)]],
+    device const uchar *s12 [[buffer(16)]],  device const uchar *s13 [[buffer(17)]],
+    device const uchar *s14 [[buffer(18)]],  device const uchar *s15 [[buffer(19)]],
+    device const uchar *s16 [[buffer(20)]],  device const uchar *s17 [[buffer(21)]],
+    device const uchar *s18 [[buffer(22)]],  device const uchar *s19 [[buffer(23)]],
+    device const uchar *s20 [[buffer(24)]],  device const uchar *s21 [[buffer(25)]],
+    device const uchar *s22 [[buffer(26)]],  device const uchar *s23 [[buffer(27)]],
+    uint output [[thread_position_in_grid]])
+{
+    uint z = 0;
+    while (z + 1 < shape.w && output >= sl[z + 1].rowStart) ++z;
+    const uint row = output - sl[z].rowStart;
+    if (row >= sl[z].outDim) return;
+    device const uchar *w;
+    switch (z) {
+        case 0: w = s0; break;  case 1: w = s1; break;  case 2: w = s2; break;  case 3: w = s3; break;
+        case 4: w = s4; break;  case 5: w = s5; break;  case 6: w = s6; break;  case 7: w = s7; break;
+        case 8: w = s8; break;  case 9: w = s9; break;  case 10: w = s10; break;  case 11: w = s11; break;
+        case 12: w = s12; break;  case 13: w = s13; break;  case 14: w = s14; break;  case 15: w = s15; break;
+        case 16: w = s16; break;  case 17: w = s17; break;  case 18: w = s18; break;  case 19: w = s19; break;
+        case 20: w = s20; break;  case 21: w = s21; break;  case 22: w = s22; break;  case 23: w = s23; break;
+        default: return;
+    }
+    const GemvParams p = {sl[z].wOff, sl[z].sOff, sl[z].bOff, sl[z].outDim,
+                          shape.x, shape.y, BITS, shape.z >> 8, sl[z].yOff, sl[z].xOff};
+    y[p.yOff + row] = gemv_affine_ordered_words<BITS>(x, w, w, w, p, row);
+}
+
+template [[host_name("gemv_affine_ordered_multi_q4")]] kernel decltype(gemv_affine_ordered_multi_q<4>) gemv_affine_ordered_multi_q<4>;
+template [[host_name("gemv_affine_ordered_multi_q8")]] kernel decltype(gemv_affine_ordered_multi_q<8>) gemv_affine_ordered_multi_q<8>;
 
 // 8-bit variant of the fast path: 4 weights per uint32 word. Same alignment
 // requirement; group size divisible by 4.
@@ -825,7 +1049,7 @@ struct GemmQuantized {
         GEMM_UNROLL for (uint i = 0; i < 16 / perWord; ++i) {
             const uint word = q[i];
             GEMM_UNROLL for (uint j = 0; j < perWord; ++j)
-                d[(i * perWord + j) * GEMM_OUT] = s * float((word >> (BITS * j)) & ((1u << BITS) - 1)) + b;
+                d[(i * perWord + j) * GEMM_OUT] = gemv_dequantize(s, (word >> (BITS * j)) & ((1u << BITS) - 1), b);
         }
     }
 };

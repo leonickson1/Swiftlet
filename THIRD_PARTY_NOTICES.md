@@ -12,6 +12,12 @@ Swiftlet builds on the work of several open-source projects.
 - **colibrì** (Apache 2.0), https://github.com/JustVugg/colibri: cache and
   placement policies (learned pinning, router-lookahead prefetch, batch-union
   prefill) and the correctness-first measurement discipline.
+- **TensorFold** (Apache 2.0), https://github.com/ashhart/TensorFold,
+  commit `cc3100f78448db63f28886902b428db9724b10ba`:
+  `zig/kernels/metal/core/tile_qmm.metal`, `tile_qmv.metal`, and
+  `zig/tests/tile_qmm_check.zig` informed the ordered GEMV design and checks:
+  give decode the tile's accumulation order. Swiftlet uses an in-order
+  float fma chain over its own dequantized weights; no donor code is copied.
 
 ## Reference implementations
 
