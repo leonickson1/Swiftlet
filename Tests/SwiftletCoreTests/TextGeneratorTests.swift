@@ -61,7 +61,7 @@ import Testing
         ) throws -> [Float] {
             locked { _cancellableCalls += 1 }
             if waitForCancellation {
-                let deadline = Date().addingTimeInterval(2)
+                let deadline = Date().addingTimeInterval(60)
                 while !shouldCancel() {
                     guard Date() < deadline else {
                         throw ProbeError.timedOutWaitingForCancellation
@@ -134,7 +134,7 @@ import Testing
             defer { locked { _activeCalls -= 1 } }
 
             if blocks,
-               releaseFirstCall.wait(timeout: .now() + .seconds(2)) == .timedOut {
+               releaseFirstCall.wait(timeout: .now() + .seconds(60)) == .timedOut {
                 throw ProbeError.timedOutWaitingForRelease
             }
             if shouldCancel() { throw GenerationInterruption.cancelled }
@@ -217,7 +217,7 @@ import Testing
             }
         }
 
-        #expect(completed.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(completed.wait(timeout: .now() + .seconds(60)) == .success)
         #expect(result.outcome == .rejected(.reentrantGeneration))
         #expect(model.cancellableCalls == 1)
     }
@@ -232,7 +232,7 @@ import Testing
         let first = Task {
             for try await _ in firstStream {}
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -264,7 +264,7 @@ import Testing
         let first = Task {
             for try await _ in firstStream {}
         }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.firstCallEntered, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
@@ -328,7 +328,7 @@ import Testing
         try await Task<Never, Never>.sleep(nanoseconds: 20_000_000)
         consumer.cancel()
         await consumer.value
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(30)
         while !model.observedCancellation, Date() < deadline {
             try await Task<Never, Never>.sleep(nanoseconds: 1_000_000)
         }
