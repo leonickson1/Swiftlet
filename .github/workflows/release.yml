@@ -1,0 +1,108 @@
+name: Draft release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          swift --version
+
+      - name: Check release versions
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/.*string = "\([0-9.]*\)".*/\1/p' Sources/SwiftletCore/SwiftletVersion.swift)"
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match SwiftletVersion ($version)" >&2
+            exit 1
+          fi
+          settings="$(xcodebuild -project SwiftletChat/macai.xcodeproj -scheme macai \
+            -configuration Release -derivedDataPath "$PWD/SwiftletChat/build/release" \
+            -showBuildSettings -json)"
+          app_version="$(python3 -c 'import json, sys; print(next(x["buildSettings"]["MARKETING_VERSION"] for x in json.load(sys.stdin) if x["target"] == "macai"))' <<< "$settings")"
+          if [[ "$app_version" != "$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match Swiftlet Chat MARKETING_VERSION ($app_version)" >&2
+            exit 1
+          fi
+
+      - name: Test engine and CLI
+        run: |
+          swift build
+          swift test --no-parallel
+          python3 scripts/test_cli_failures.py --bin-dir .build/debug
+
+      - name: Package release archives
+        run: |
+          set -euo pipefail
+          scripts/package-release.sh "$PWD/dist"
+          SwiftletChat/scripts/build-release.sh "$PWD/dist"
+          cd dist
+          version="${GITHUB_REF_NAME#v}"
+          shasum -a 256 "Swiftlet-Chat-$version.zip" > "Swiftlet-Chat-$version.zip.sha256"
+          shasum -a 256 -c "swiftlet-v$version-macos-arm64.tar.gz.sha256"
+          shasum -a 256 -c "Swiftlet-Chat-$version.zip.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-archives
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-archives
+          path: dist
+
+      - name: Create draft release and print Homebrew metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          version="${GITHUB_REF_NAME#v}"
+          engine="swiftlet-v$version-macos-arm64.tar.gz"
+          chat="Swiftlet-Chat-$version.zip"
+          sha256sum -c "$engine.sha256"
+          sha256sum -c "$chat.sha256"
+          gh release create "$GITHUB_REF_NAME" \
+            "$engine" "$engine.sha256" "$chat" "$chat.sha256" \
+            --draft --verify-tag --title "Swiftlet $GITHUB_REF_NAME" --generate-notes
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          {
+            echo '### Homebrew formula'
+            echo '```ruby'
+            printf 'url "%s/%s"\nsha256 "%s"\n' "$base" "$engine" "$(cut -d' ' -f1 "$engine.sha256")"
+            echo '```'
+            echo '### Homebrew cask'
+            echo '```ruby'
+            printf 'url "%s/%s"\nsha256 "%s"\n' "$base" "$chat" "$(cut -d' ' -f1 "$chat.sha256")"
+            echo '```'
+            echo 'Review and publish the draft release before updating the tap.'
+          } >> "$GITHUB_STEP_SUMMARY"
