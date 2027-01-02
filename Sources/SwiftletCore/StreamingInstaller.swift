@@ -103,6 +103,8 @@ public final class StreamingInstaller {
     /// Cumulative bytes written this run (direct-download path), reported
     /// about every 8 MB — drive UI progress from this, not from log lines.
     public var onBytes: ((Int) -> Void)?
+    /// Current file and cumulative direct download bytes, including resumed data.
+    public var onDownloadProgress: ((String, Int, Int) -> Void)?
     /// Installs even when the output volume looks too small.
     public var skipSpaceCheck = false
     var freeSpace = Qpack.freeSpace(for:)
@@ -185,10 +187,20 @@ public final class StreamingInstaller {
                     try d.write(to: outputDir.appendingPathComponent(aux))
                 }
             }
-            for (file, size) in manifest.files.sorted(by: { $0.key < $1.key })
-            where file != "packed_experts/layout.json" {
+            let files = manifest.files.filter { $0.key != "packed_experts/layout.json" }
+            var total = 0
+            for size in files.values {
+                guard size >= 0, size <= Int.max - total else { throw Error.ioError("invalid manifest size") }
+                total += size
+            }
+            var completed = 0
+            for (file, size) in files.sorted(by: { $0.key < $1.key }) {
                 if shouldCancel?() == true { throw Error.cancelled }
-                try downloadFile(file, expectedSize: size, expectedHash: expectedHashes[file])
+                try downloadFile(file, expectedSize: size, expectedHash: expectedHashes[file]) { [completed, total] cursor in
+                    self.onDownloadProgress?(file, completed + cursor, total)
+                }
+                completed += size
+                onDownloadProgress?(file, completed, total)
             }
             // Manifest last: its presence marks the container complete.
             try mData.write(to: outputDir.appendingPathComponent("manifest.json"))
@@ -540,7 +552,7 @@ public final class StreamingInstaller {
     /// Direct download of one container file with byte-offset resume. When
     /// `expectedHash` is given, the finished file is checked against it and a
     /// mismatch deletes the file and throws, so a later run re-fetches it.
-    private func downloadFile(_ name: String, expectedSize: Int, expectedHash: String?) throws {
+    private func downloadFile(_ name: String, expectedSize: Int, expectedHash: String?, progress: @escaping (Int) -> Void) throws {
         let dest = outputDir.appendingPathComponent(name)
         try FileManager.default.createDirectory(
             at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -559,7 +571,6 @@ public final class StreamingInstaller {
                 return
             }
         }
-        let start = existing
         // A truncated-garbage or corrupt file restarts from zero.
         let resumeFrom = (existing > 0 && existing < expectedSize) ? existing : 0
         let fd = open(dest.path, O_WRONLY | O_CREAT, 0o644)
@@ -570,7 +581,7 @@ public final class StreamingInstaller {
         // Incremental SHA-256 is only valid from byte 0: a resume cannot see the
         // bytes already on disk, so in that case we re-read the file at the end.
         var hasher: SHA256? = (expectedHash != nil && resumeFrom == 0) ? SHA256() : nil
-        _ = start
+        progress(cursor)
         log("\(name): downloading from byte \(cursor) of \(expectedSize)")
         try streamShard(name, from: cursor, expectedSize: expectedSize) { chunk in
             let wrote = chunk.withUnsafeBytes { pwrite(fd, $0.baseAddress!, chunk.count, off_t(cursor)) }
@@ -578,6 +589,7 @@ public final class StreamingInstaller {
             hasher?.update(data: chunk)
             cursor += chunk.count
             self.reportBytes(chunk.count)
+            if cursor / (8 << 20) != (cursor - chunk.count) / (8 << 20) { progress(cursor) }
             if cursor % (256 * 1024 * 1024) < chunk.count {
                 self.log(String(format: "  %@ %.0f%%", name, 100 * Double(cursor) / Double(expectedSize)))
             }

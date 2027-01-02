@@ -23,6 +23,7 @@ let usage = """
       swiftlet-repack --source <mlx-checkpoint-dir> --output <dir>.qpack
       swiftlet-repack --from-hf <org/repo> --output <dir>.qpack    (streaming, resumable)
       swiftlet-repack --from-url <base-url> --output <dir>.qpack   (R2/CDN mirror, resumable)
+      --progress-json      report direct --from-url download progress to stderr as JSON lines
       --skip-space-check   write even when the disk looks too full for the container
     """
 if args.contains("--help") || args.contains("-h") {
@@ -50,6 +51,14 @@ do {
             outputDir: URL(fileURLWithPath: output)
         )
         installer.skipSpaceCheck = skipSpaceCheck
+        if args.contains("--progress-json") {
+            installer.onDownloadProgress = { file, done, total in
+                if var data = try? JSONSerialization.data(withJSONObject: ["file": file, "done": done, "total": total]) {
+                    data.append(0x0a)
+                    FileHandle.standardError.write(data)
+                }
+            }
+        }
         try installer.install()
     } else if let source = value("--source") {
         var repacker = QpackRepacker(
