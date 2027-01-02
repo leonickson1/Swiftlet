@@ -1004,7 +1004,7 @@ public final class QwenMetalModel {
         }
     }
 
-    private func commitAndWait(_ cb: MTLCommandBuffer) {
+    private func commitAndWait(_ cb: MTLCommandBuffer) throws {
         let counters = activeStepCounters
         var encodeSeconds = 0.0
         if let counters, counters.bufferOpen {
@@ -1028,6 +1028,8 @@ public final class QwenMetalModel {
         counters?.blockingWaitSeconds += waitSeconds
 
         let completed = cb.status == .completed
+        let failure = GPUCommandError.check(
+            status: cb.status, error: cb.error, label: "a model step")
         var gpuSeconds: Double?
         if !completed {
             counters?.commandBufferErrors += 1
@@ -1042,7 +1044,10 @@ public final class QwenMetalModel {
                 counters?.gpuUntimedCommandBuffers += 1
             }
         }
-        guard let counters else { return }
+        guard let counters else {
+            if let failure { throw failure }
+            return
+        }
 
         var phaseGpu: [StepPhase: Double]?
         if completed, let sb = counters.bufferSampleBuffer,
@@ -1086,6 +1091,7 @@ public final class QwenMetalModel {
         counters.bufferPhaseSampleRanges = []
         counters.bufferSamplingBroken = false
         counters.bufferCorrelationStart = nil
+        if let failure { throw failure }
     }
 
     /// Converts resolved dispatch-boundary timestamp samples into per-phase
@@ -1131,7 +1137,7 @@ public final class QwenMetalModel {
         let (cb, enc) = beginStepCommandBuffer()
         try phase(label) { try body(enc) }
         enc.endEncoding()
-        commitAndWait(cb)
+        try commitAndWait(cb)
     }
 
     private func readY(_ offset: Int, _ count: Int) -> [Float] {
@@ -1996,7 +2002,7 @@ extension QwenMetalModel {
                     try encLookahead(enc, layer: li, slot: slot)
                 }
                 enc.endEncoding()
-                commitAndWait(cb)
+                try commitAndWait(cb)
                 try checkGenerationCancellation(shouldCancel)
             } else {
                 // S2: the whole attention layer in one command buffer — no
@@ -2034,7 +2040,7 @@ extension QwenMetalModel {
                     }
                 }
                 enc.endEncoding()
-                commitAndWait(cb)
+                try commitAndWait(cb)
                 if let indexer = attn.indexer {
                     let ix = cfg.indexer!
                     let qk = readSlot(slot, reg.idx, (ix.heads + 1) * ix.headDim)
@@ -2058,7 +2064,7 @@ extension QwenMetalModel {
                             try encLookahead(enc2, layer: li, slot: slot)
                         }
                         enc2.endEncoding()
-                        commitAndWait(cb2)
+                        try commitAndWait(cb2)
                     }
                 }
                 gapScope(\.gapKVMirrorSeconds) {
@@ -2101,7 +2107,7 @@ extension QwenMetalModel {
             activeStepCounters?.logitProjections += 1
         }
         enc.endEncoding()
-        commitAndWait(cb)
+        try commitAndWait(cb)
         try checkGenerationCancellation(shouldCancel)
 
         guard projectLogits else { return [] }
@@ -3054,7 +3060,7 @@ extension QwenMetalModel {
                     try encChunkRouterProbe(enc, moeGate: L.moe.gate, fl: fl, tokens: S)
                 }
                 enc.endEncoding()
-                commitAndWait(cb)
+                try commitAndWait(cb)
             } else {
                 // S2 batched attention: one command buffer carries the whole
                 // chunk. Every token's q/k/v projections, then every token's
@@ -3098,7 +3104,7 @@ extension QwenMetalModel {
                 }
                 if sparse, let indexer = attn.indexer {
                     enc.endEncoding()
-                    commitAndWait(cb)
+                    try commitAndWait(cb)
                     let qk = appendIndexerKeys(indexer, layer: li, basePosition: basePosition, tokens: S, state: state)
                     let picks = QwenCPUModel.indexerPicks(
                         qk: qk, S: S, past: basePosition, config: cfg, qNorm: indexer.qNorm,
@@ -3115,7 +3121,7 @@ extension QwenMetalModel {
                     try encChunkRouterProbe(enc, moeGate: L.moe.gate, fl: fl, tokens: S)
                 }
                 enc.endEncoding()
-                commitAndWait(cb)
+                try commitAndWait(cb)
                 if !sparse, let indexer = attn.indexer {
                     _ = appendIndexerKeys(indexer, layer: li, basePosition: basePosition, tokens: S, state: state)
                 }
@@ -3164,7 +3170,7 @@ extension QwenMetalModel {
             activeStepCounters?.logitProjections += 1
         }
         enc.endEncoding()
-        commitAndWait(cb)
+        try commitAndWait(cb)
 
         let processed = chunks.reduce(0) { $0 + $1.count }
         state.position += processed
