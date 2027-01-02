@@ -920,6 +920,22 @@ final class HTTPHandler: ChannelInboundHandler {
             ]))
         case (.POST, "/v1/chat/completions"):
             handleChat(context: context, body: body)
+        case (.GET, "/v1/cache/stats"):
+            let response = NIOLoopBound((self, context), eventLoop: context.eventLoop)
+            context.eventLoop.makeFutureWithTask { [session] in
+                await session.cacheStats()
+            }.whenSuccess { stats in
+                let (handler, context) = response.value
+                handler.respondJSON(context, status: .ok, data: jsonData([
+                    "budget_gb": stats.budgetGB,
+                    "configured_budget_gb": stats.configuredBudgetGB,
+                    "resident_experts": stats.residentExperts,
+                    "total_experts": stats.totalExperts,
+                    "hits": stats.hits, "misses": stats.misses,
+                    "hit_rate": stats.hitRate,
+                    "startup_fill": ["state": stats.fillState.rawValue, "filled": stats.startupFilled],
+                ]))
+            }
         case (.POST, "/v1/cache/flush"):
             // The server generation queue waits for the entire reply. Reset
             // from another worker so it can cancel that reply at a safe

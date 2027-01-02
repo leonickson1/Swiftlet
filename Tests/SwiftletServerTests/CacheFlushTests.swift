@@ -129,6 +129,35 @@ import Testing
         ])
     }
 
+    @Test func cacheStatsAreReadOnlyWithoutAnExpertCache() async throws {
+        let model = try ProbeModel()
+        let session = makeSession(model)
+        try await withServer(session: session) { base in
+            let first = [["role": "user", "content": "one"]]
+            _ = try await URLSession.shared.data(for: chat(base, messages: first))
+
+            let (data, response) = try await URLSession.shared.data(for:
+                request(base, path: "v1/cache/stats", method: "GET"))
+            try #require((response as? HTTPURLResponse)?.statusCode == 200)
+            let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(json["configured_budget_gb"] as? Double == session.cacheBudgetGB)
+            for key in ["budget_gb", "resident_experts", "total_experts", "hits", "misses", "hit_rate"] {
+                #expect(json[key] as? Double == 0, "unexpected \(key)")
+            }
+            let fill = try #require(json["startup_fill"] as? [String: Any])
+            #expect(fill["state"] as? String == "unavailable")
+            #expect(fill["filled"] as? Int == 0)
+
+            let (_, post) = try await URLSession.shared.data(for: request(base, path: "v1/cache/stats"))
+            #expect((post as? HTTPURLResponse)?.statusCode == 404)
+            let next = first + [
+                ["role": "assistant", "content": "A"], ["role": "user", "content": "next"],
+            ]
+            _ = try await URLSession.shared.data(for: chat(base, messages: next))
+            #expect(model.calls == [[10], [65], [20], [65]], "reading stats must preserve the warm continuation")
+        }
+    }
+
     @Test func postFlushDropsWarmConversationAndGetDoesNot() async throws {
         let model = try ProbeModel()
         let session = makeSession(model)

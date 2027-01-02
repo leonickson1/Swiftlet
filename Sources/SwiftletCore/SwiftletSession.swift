@@ -425,6 +425,57 @@ public final class SwiftletSession: @unchecked Sendable {
         }
     }
 
+    // MARK: - Cache statistics
+
+    package struct CacheStats: Sendable {
+        package enum FillState: String, Sendable {
+            case unavailable, disabled, running, done, failed
+        }
+
+        package let configuredBudgetGB: Double
+        package let budgetGB: Double
+        package let residentExperts, totalExperts: Int
+        package let hits, misses: Int
+        package let fillState: FillState
+        package let startupFilled: Int
+
+        package var hitRate: Double {
+            let lookups = Double(hits) + Double(misses)
+            return lookups == 0 ? 0 : Double(hits) / lookups
+        }
+    }
+
+    private var startupFillState: CacheStats.FillState = .disabled
+
+    /// Decode mutates the cache on the generation queue without holding
+    /// genLock. Queue behind it, then exclude pressure resizes just as a
+    /// startup fill batch does. Only the copied counters leave the queue.
+    package func cacheStats() async -> CacheStats {
+        await withCheckedContinuation { continuation in
+            generationQueue.async {
+                let stats = self.genLock.withLock {
+                    let cache = (self.model as? QwenMetalModel)?.expertCache
+                    let layout = cache?.layout
+                    let bytes = Double(cache?.budgetBytes ?? 0)
+                    let gib = Double(1 << 30)
+                    // Keep the requested decimal (e.g. 0.4) if it describes the
+                    // installed cache. A failed resize leaves the old one in place.
+                    let target = self.appliedCacheBudgetGB
+                    let matches = bytes > 0 && bytes == (target * gib).rounded(.down)
+                    return CacheStats(
+                        configuredBudgetGB: self.cacheBudgetGB,
+                        budgetGB: matches ? target : bytes / gib,
+                        residentExperts: cache?.residentCount ?? 0,
+                        totalExperts: layout.map { $0.layerCount * $0.expertCount } ?? 0,
+                        hits: cache?.hits ?? 0, misses: cache?.misses ?? 0,
+                        fillState: cache == nil ? .unavailable : self.startupFillState,
+                        startupFilled: cache?.startupFilled ?? 0)
+                }
+                continuation.resume(returning: stats)
+            }
+        }
+    }
+
     // MARK: - Startup cache fill
 
     /// Starts a background fill of the expert cache's free slots in container
@@ -435,9 +486,6 @@ public final class SwiftletSession: @unchecked Sendable {
     /// normally-used slot, so real traffic evicts them first. No-op on models
     /// without an expert cache. Call once, after init.
     public func startStartupCacheFill(batchExperts: Int = 8) {
-        guard (model as? QwenMetalModel)?.expertCache != nil else { return }
-        print("[SwiftletSession] startup cache fill: begins "
-              + "(batches of \(max(1, batchExperts)); engine requests take priority)")
         scheduleFillStep(cursor: ExpertCache.FillCursor(), batch: max(1, batchExperts))
     }
 
@@ -453,10 +501,16 @@ public final class SwiftletSession: @unchecked Sendable {
                 self.genLock.unlock()
                 return
             }
+            if self.startupFillState == .disabled {
+                print("[SwiftletSession] startup cache fill: begins "
+                      + "(batches of \(batch); engine requests take priority)")
+            }
             let next: ExpertCache.FillCursor?
             do {
                 next = try cache.startupFill(from: cursor, count: batch)
+                self.startupFillState = next == nil ? .done : .running
             } catch {
+                self.startupFillState = .failed
                 self.genLock.unlock()
                 print("[SwiftletSession] startup cache fill: stopped (\(error))")
                 return
