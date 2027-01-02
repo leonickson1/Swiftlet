@@ -8,7 +8,7 @@ import SwiftletCore
 // TurboFieldfare's). One warm model, requests serialized. No auth/TLS: keep it
 // on 127.0.0.1.
 //
-//   swiftlet-server --model <dir> [--model-name <id>] [--port 8080] [--cache-gb 2]
+//   swiftlet-server --model <dir> [--model-name <id>] [--port 8080] [--cache-gb 2] [--no-startup-fill]
 
 /// Message content per the OpenAI Chat Completions spec: a plain string, an
 /// array of parts ([{type:"text",text:"..."}]), or null on tool-call turns.
@@ -229,10 +229,11 @@ func numericFlag<T: LosslessStringConvertible & Comparable>(
     }
 }
 let usage = """
-    usage: swiftlet-server --model <dir> [--model-name <id>] [--port 8080] [--cache-gb 2]
+    usage: swiftlet-server --model <dir> [--model-name <id>] [--port 8080] [--cache-gb 2] [--no-startup-fill]
 
     --model-name sets the id in /v1/models and chat responses.
     It defaults to the model directory name without a trailing .qpack.
+    --no-startup-fill skips filling the expert cache before the first request.
 
     exit codes: 2 usage; a model that fails to open exits by kind, one stderr line naming it:
     \([StartupFailure.container(""), .config(""), .resource(""), .backend("")]
@@ -299,6 +300,14 @@ FileHandle.standardError.write(Data(String(
     format: "memory-pressure source registered (warning/critical shrink the expert cache to %.2f GB, normal restores %.2f GB)\n",
     min(SwiftletSession.pressureShrinkGB, session.cacheBudgetGB), session.cacheBudgetGB
 ).utf8))
+// Fill the expert cache's free slots before the first request arrives, in
+// container order, yielding to any request that does: cold first turns were
+// paying every expert read. Off with --no-startup-fill.
+if cliArgs.contains("--no-startup-fill") {
+    FileHandle.standardError.write(Data("startup cache fill: off (--no-startup-fill)\n".utf8))
+} else {
+    session.startStartupCacheFill()
+}
 let modelName = servedModelID(for: modelURL, override: flag("--model-name"))
 // OpenAI SDKs now send system prompts as the `developer` role. A chat template
 // whose source never names that role silently drops the message or renders a

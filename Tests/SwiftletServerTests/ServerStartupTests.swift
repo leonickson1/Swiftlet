@@ -97,6 +97,7 @@ import SwiftletCore
         #expect(run.stderr.isEmpty)
         expectUsage(run.stdout)
         #expect(run.stdout.contains("--model-name <id>"))
+        #expect(run.stdout.contains("--no-startup-fill"))
     }
 
     @Test func emptyModelNameFailsBeforeLoadingTheModel() throws {
