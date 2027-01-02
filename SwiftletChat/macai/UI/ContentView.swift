@@ -79,6 +79,7 @@ struct ContentView: View {
                     PreviewPane(stateManager: previewStateManager)
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) { UpdateBanner() }
             .searchable(text: $searchText, isPresented: $isSearchPresented, placement: .toolbar, prompt: "Search in chat…")
             .onSubmit(of: .search) {
                 // Handle Enter key in search field - go to next occurrence
