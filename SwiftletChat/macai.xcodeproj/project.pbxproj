@@ -8,10 +8,12 @@
 
 /* Begin PBXBuildFile section */
 		8116518A1F51AD65F85C8261 /* SwiftletTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29B33351E1CA27C4C5C2C513 /* SwiftletTests.swift */; };
+		5A7E91C2D4B84F0A9C3E1103 /* ReplyStatsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A7E91C2D4B84F0A9C3E1104 /* ReplyStatsTests.swift */; };
 		994AF3CEB1703A40E81EB9F2 /* SwiftletServiceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 852BFB0097FCA29AC3308FC0 /* SwiftletServiceSettings.swift */; };
 		CB7FD922C86FC33DD0AA8786 /* SwiftletServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0327599ED5CEF9148DB32225 /* SwiftletServer.swift */; };
 		A67358FFE396DA934F62189B /* SwiftletModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5E266F4DFA53CF90C8B90E8 /* SwiftletModels.swift */; };
 		483D16843E31CEF8B6F6E54D /* SwiftletHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92FE16C75128000BAAA990A0 /* SwiftletHandler.swift */; };
+		5A7E91C2D4B84F0A9C3E1101 /* ReplyStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A7E91C2D4B84F0A9C3E1102 /* ReplyStats.swift */; };
 		0E7C2F2B3A4D4E5F9B8C7D6E /* MessageCellTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E7C2F2A3A4D4E5F9B8C7D6E /* MessageCellTests.swift */; };
 		2DEB5B6E4EFE4D8C90FBA248 /* MacaiTextField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04F05D023BB34EF796C7F7D3 /* MacaiTextField.swift */; };
 		40D375E212F2451ABC09D333 /* QuickLookPreviewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 090CED78E6224CCB84778089 /* QuickLookPreviewer.swift */; };
@@ -137,10 +139,12 @@
 
 /* Begin PBXFileReference section */
 		29B33351E1CA27C4C5C2C513 /* SwiftletTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftletTests.swift; sourceTree = "<group>"; };
+		5A7E91C2D4B84F0A9C3E1104 /* ReplyStatsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplyStatsTests.swift; sourceTree = "<group>"; };
 		852BFB0097FCA29AC3308FC0 /* SwiftletServiceSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftletServiceSettings.swift; sourceTree = "<group>"; };
 		0327599ED5CEF9148DB32225 /* SwiftletServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftletServer.swift; sourceTree = "<group>"; };
 		B5E266F4DFA53CF90C8B90E8 /* SwiftletModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftletModels.swift; sourceTree = "<group>"; };
 		92FE16C75128000BAAA990A0 /* SwiftletHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftletHandler.swift; sourceTree = "<group>"; };
+		5A7E91C2D4B84F0A9C3E1102 /* ReplyStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplyStats.swift; sourceTree = "<group>"; };
 		04F05D023BB34EF796C7F7D3 /* MacaiTextField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacaiTextField.swift; sourceTree = "<group>"; };
 		090CED78E6224CCB84778089 /* QuickLookPreviewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookPreviewer.swift; sourceTree = "<group>"; };
 		14461D2B9E6A48DEB427E5F1 /* NotificationPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationPresenter.swift; sourceTree = "<group>"; };
@@ -270,6 +274,7 @@
 				0327599ED5CEF9148DB32225 /* SwiftletServer.swift */,
 				B5E266F4DFA53CF90C8B90E8 /* SwiftletModels.swift */,
 				92FE16C75128000BAAA990A0 /* SwiftletHandler.swift */,
+				5A7E91C2D4B84F0A9C3E1102 /* ReplyStats.swift */,
 			);
 			path = Swiftlet;
 			sourceTree = "<group>";
@@ -495,6 +500,7 @@
 			isa = PBXGroup;
 			children = (
 				29B33351E1CA27C4C5C2C513 /* SwiftletTests.swift */,
+				5A7E91C2D4B84F0A9C3E1104 /* ReplyStatsTests.swift */,
 				0E7C2F293A4D4E5F9B8C7D6E /* UI */,
 				4ABDBE6729F86E6300661B2D /* Utilities */,
 			);
@@ -714,6 +720,7 @@
 				CB7FD922C86FC33DD0AA8786 /* SwiftletServer.swift in Sources */,
 				A67358FFE396DA934F62189B /* SwiftletModels.swift in Sources */,
 				483D16843E31CEF8B6F6E54D /* SwiftletHandler.swift in Sources */,
+				5A7E91C2D4B84F0A9C3E1101 /* ReplyStats.swift in Sources */,
 				4A2D3CEB2D5794B10082A262 /* ThemeMode.swift in Sources */,
 				4A8560DC2EF0C429007A5E42 /* V1ToV3Migration.swift in Sources */,
 				4A1F0A0A29CEFB7F002A139A /* MessageCell.swift in Sources */,
@@ -796,6 +803,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8116518A1F51AD65F85C8261 /* SwiftletTests.swift in Sources */,
+				5A7E91C2D4B84F0A9C3E1103 /* ReplyStatsTests.swift in Sources */,
 				0E7C2F2B3A4D4E5F9B8C7D6E /* MessageCellTests.swift in Sources */,
 				4ABDBE6B29F86E8D00661B2D /* MessageParserTests.swift in Sources */,
 				4F432A6BC5E64A3390D5F2C5 /* PDFHandlingTests.swift in Sources */,

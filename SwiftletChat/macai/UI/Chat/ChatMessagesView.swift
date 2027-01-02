@@ -57,7 +57,8 @@ struct ChatMessagesView: View {
                                     isStreaming: isStreaming,
                                     isLatestMessage: messageEntity.objectID == chatViewModel.sortedMessages.last?.objectID,
                                     reasoningDuration: reasoningDurations[messageEntity.objectID] ?? storedDuration,
-                                    isActiveReasoning: messageEntity.objectID == activeReasoningMessageID
+                                    isActiveReasoning: messageEntity.objectID == activeReasoningMessageID,
+                                    replyStats: messageEntity.replyStats?.line
                                 )
                                 ChatBubbleView(content: bubbleContent, message: messageEntity, searchText: $searchText, currentSearchOccurrence: chatViewModel.currentSearchOccurrence)
                                     .id(messageEntity.objectID)

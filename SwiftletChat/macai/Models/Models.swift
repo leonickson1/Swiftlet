@@ -3,6 +3,7 @@
 //  macai
 //
 //  Created by Renat Notfullin on 24.04.2023.
+//  Modified for Swiftlet Chat (see NOTICE).
 //
 
 import CoreData
@@ -218,6 +219,13 @@ public class MessageEntity: NSManagedObject, Identifiable {
     @NSManaged public var sequence: Int64
     @NSManaged public var chat: ChatEntity?
     @NSManaged public var reasoningDuration: Double
+
+    /// Kept as JSON in `messageParts`, which nothing else uses, so the database
+    /// model stays as it is.
+    var replyStats: ReplyStats? {
+        get { messageParts.flatMap { try? JSONDecoder().decode(ReplyStats.self, from: $0) } }
+        set { messageParts = newValue.flatMap { try? JSONEncoder().encode($0) } }
+    }
 }
 
 /// Legacy Chat struct, used for migration from old storage, for exporting and importing data in JSON

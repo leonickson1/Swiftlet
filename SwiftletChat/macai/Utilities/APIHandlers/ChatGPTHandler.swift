@@ -25,6 +25,7 @@ class ChatGPTHandler: OpenAIHandlerBase, APIService {
     var extraBodyFields: [String: Any] = [:]
     /// The finish_reason of the last reply ("stop", "length", ...), when the server sent one.
     private(set) var lastFinishReason: String?
+    private(set) var lastReplyStats: ReplyStats?
 
     init(config: APIServiceConfiguration, session: URLSession) {
         super.init(config: config, session: session)
@@ -74,6 +75,7 @@ class ChatGPTHandler: OpenAIHandlerBase, APIService {
     func sendMessageStream(_ requestMessages: [[String: String]], temperature: Float) async throws
         -> AsyncThrowingStream<String, Error>
     {
+        lastReplyStats = nil
         return AsyncThrowingStream { continuation in
             let request = self.prepareRequest(
                 requestMessages: requestMessages,
@@ -85,6 +87,8 @@ class ChatGPTHandler: OpenAIHandlerBase, APIService {
             let streamTask = Task {
                 defer { self.activeStreamTask = nil }
                 do {
+                    var meter = ReplyMeter()
+                    var failed = false
                     let (stream, response) = try await session.bytes(for: request)
                     let result = self.handleAPIResponse(response, data: nil, error: nil)
                     switch result {
@@ -113,7 +117,9 @@ class ChatGPTHandler: OpenAIHandlerBase, APIService {
                             if let jsonData = jsonData.data(using: .utf8) {
                                 let (finished, error, messageData, _) = parseDeltaJSONResponse(data: jsonData)
 
+                                meter.read(jsonData)
                                 if error != nil {
+                                    failed = true
                                     continuation.finish(throwing: error)
                                 }
                                 else {
@@ -121,12 +127,15 @@ class ChatGPTHandler: OpenAIHandlerBase, APIService {
                                         continuation.yield(messageData!)
                                     }
                                     if finished {
+                                        // Before finish(): the reader asks as soon as the stream ends.
+                                        if !failed && !Task.isCancelled { self.lastReplyStats = meter.stats }
                                         continuation.finish()
                                     }
                                 }
                             }
                         }
                     }
+                    if !failed && !Task.isCancelled { self.lastReplyStats = meter.stats }
                     continuation.finish()
                 }
                 catch {

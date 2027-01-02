@@ -3,6 +3,7 @@
 //  macai
 //
 //  Created by Renat on 17.07.2024.
+//  Modified for Swiftlet Chat (see NOTICE).
 //
 
 import Foundation
@@ -35,6 +36,9 @@ protocol APIService {
     func fetchModels() async throws -> [AIModel]
 
     func cancelCurrentRequest()
+
+    /// Timing of the last streamed reply; nil until one finishes without an error.
+    var lastReplyStats: ReplyStats? { get }
 }
 
 protocol APIServiceConfiguration {
@@ -58,4 +62,6 @@ extension APIService {
     }
 
     func cancelCurrentRequest() {}
+
+    var lastReplyStats: ReplyStats? { nil }
 }

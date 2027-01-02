@@ -20,6 +20,8 @@ Changes from macai, starting from macai commit 99300f7 (2026-08-16):
   ~/Library/Application Support/Swiftlet Chat.
 - Chat names for the Swiftlet service come from the first message, and the
   Swiftlet service sends the whole chat and a reply limit (max_tokens).
+- Added a line under each reply with its token count, speed and time to the
+  first token, and a setting to hide it.
 - New name, bundle identifier, icon and Keychain service name.
 
 Swift files changed from macai carry a note saying so in their header.

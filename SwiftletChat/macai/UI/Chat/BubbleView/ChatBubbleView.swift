@@ -3,6 +3,7 @@
 //  macai
 //
 //  Created by Renat Notfullin on 18.03.2023.
+//  Modified for Swiftlet Chat (see NOTICE).
 //
 
 import AppKit
@@ -36,12 +37,13 @@ struct ChatBubbleContent: Equatable {
     let isLatestMessage: Bool
     let reasoningDuration: TimeInterval?
     let isActiveReasoning: Bool
+    var replyStats: String? = nil
 
     static func == (lhs: ChatBubbleContent, rhs: ChatBubbleContent) -> Bool {
         return lhs.message == rhs.message && lhs.own == rhs.own && lhs.waitingForResponse == rhs.waitingForResponse
             && lhs.systemMessage == rhs.systemMessage && lhs.isStreaming == rhs.isStreaming
             && lhs.isLatestMessage == rhs.isLatestMessage && lhs.reasoningDuration == rhs.reasoningDuration
-            && lhs.isActiveReasoning == rhs.isActiveReasoning
+            && lhs.isActiveReasoning == rhs.isActiveReasoning && lhs.replyStats == rhs.replyStats
     }
 }
 
@@ -64,6 +66,7 @@ struct ChatBubbleView: View, Equatable {
     @State private var showingDeleteConfirmation = false
     @State private var isCopied = false
     @AppStorage("chatFontSize") private var chatFontSize: Double = 14.0
+    @AppStorage("showReplyStats") private var showReplyStats: Bool = true
 
     private var effectiveFontSize: Double {
         chatFontSize
@@ -94,6 +97,13 @@ struct ChatBubbleView: View, Equatable {
                     }
 
                     bubbleContent(prefetchedElements: prefetchedElements)
+
+                    if showReplyStats, !content.own, let replyStats = content.replyStats {
+                        Text(replyStats)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 12)
+                    }
                 }
 
                 if !content.own {
