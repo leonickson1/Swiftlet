@@ -6,9 +6,10 @@ import Darwin
 /// A numeric probe of the host's memory, beside the event-level pressure
 /// monitor: the monitor says "shrink now", this says how much room actually
 /// exists. On macOS, total is the machine's physical memory and available is
-/// the pages the VM can hand out without swapping — free + inactive +
-/// speculative — capped at total. Elsewhere the probe reports nothing (the
-/// stub returns nil) and callers proceed exactly as before.
+/// the pages the VM can hand out without swapping — free + inactive, where
+/// free already contains the speculative pages — capped at total. Elsewhere
+/// the probe reports nothing (the stub returns nil) and callers proceed
+/// exactly as before.
 ///
 /// The probe informs; it never decides. An operator's explicit budget always
 /// wins over whatever the probe measures.
@@ -37,14 +38,30 @@ public struct HostMemory: Sendable, Equatable {
         var pageSize: vm_size_t = 0
         guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS else { return nil }
         let total = ProcessInfo.processInfo.physicalMemory
-        let pages = UInt64(stats.free_count) + UInt64(stats.inactive_count)
-            + UInt64(stats.speculative_count)
+        let pages = availablePages(
+            free: UInt64(stats.free_count),
+            inactive: UInt64(stats.inactive_count),
+            speculative: UInt64(stats.speculative_count))
         let (available, overflow) = pages.multipliedReportingOverflow(by: UInt64(pageSize))
         guard !overflow else { return nil }
         return HostMemory(totalBytes: total, availableBytes: min(total, available))
         #else
         return nil
         #endif
+    }
+
+    /// The pages the VM can hand out without swapping. host_statistics64
+    /// already folds the speculative pages into free_count (XNU reports
+    /// free_count = vm_page_free_count + vm_page_speculative_count), so they
+    /// must not be added again: on two 16 GB M1 minis the double count
+    /// overstated available memory by 622 MB and 126 MB. The speculative
+    /// figure is accepted and ignored so the call site names every number
+    /// it read. Pure, so the arithmetic is testable with injected counts.
+    static func availablePages(
+        free: UInt64, inactive: UInt64, speculative: UInt64
+    ) -> UInt64 {
+        _ = speculative
+        return free + inactive
     }
 
     /// One warning line when `budgetBytes` exceeds what the host measures as

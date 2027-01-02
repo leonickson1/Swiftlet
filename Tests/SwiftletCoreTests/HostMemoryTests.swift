@@ -8,6 +8,15 @@ import Testing
 @Suite struct HostMemoryTests {
     private func gb(_ n: Double) -> UInt64 { UInt64(n * Double(1 << 30)) }
 
+    /// host_statistics64 already folds the speculative pages into free_count
+    /// (XNU reports free_count = vm_page_free_count + vm_page_speculative_count),
+    /// so available is free + inactive; adding speculative_count again counts
+    /// those pages twice. Measured on two 16 GB M1 minis, the double count
+    /// overstated available memory by 622 MB and 126 MB.
+    @Test func speculativePagesAreNotCountedTwice() {
+        #expect(HostMemory.availablePages(free: 1000, inactive: 500, speculative: 200) == 1500)
+    }
+
     @Test func budgetWithinAvailableRoomSaysNothing() {
         let probe = HostMemory(totalBytes: gb(16), availableBytes: gb(8))
         #expect(HostMemory.budgetAssessment(budgetBytes: Int(gb(2)), probe: probe) == nil)
