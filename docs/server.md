@@ -127,6 +127,7 @@ decoding can return 400 before any range checks.
 | `messages[].content` | String, array of text parts, or `null` for empty text. Each part needs a `text` string. Its `type` may be `"text"`, absent or null. Parts join with no separator. Only an assistant message with nonempty `tool_calls` may omit `content`. |
 | `tools` | No functions by default. Array of objects with `type: "function"` and a `function` object with a nonempty string `name`. Include `description` and a `parameters` schema to guide the model. |
 | `tool_choice` | `"auto"` by default. `"none"` disables tools. Forcing a function or requiring a call returns 400. |
+| `messages[].reasoning_content` | Optional string. Return it with the assistant message to preserve reasoning across thinking turns. |
 | `messages[].tool_calls` | Optional array of previous calls. Each needs a string `id`, `type: "function"`, and `function` with string `name` and `arguments`. The latter is a **string encoding a JSON object**. |
 | `messages[].tool_call_id` | Optional string. On a tool result, send the corresponding call's `id`. |
 
@@ -139,6 +140,7 @@ result before requesting another completion.
 
 | Field | Default | Effect |
 | --- | --- | --- |
+| `chat_template_kwargs` | `{}` | Only `enable_thinking` is supported. It takes a boolean and defaults to `false`. Other keys return 400. |
 | `stream` | `false` | Boolean. Set to `true` for server-sent events. |
 | `n`, `best_of` | `1` | Each must equal 1. |
 | `max_tokens`, `max_completion_tokens` | `512` if both absent | Positive integers. Both are checked. `max_tokens` wins if both are present. Remaining context limits the actual budget. |
@@ -171,6 +173,26 @@ Unknown fields are ignored. This includes `model` (the process already
 loaded one), `user`, `top_k`, `stream_options`, `parallel_tool_calls` and
 `metadata`. Some SDKs require `model`, so use the ID from `/v1/models`.
 
+### Thinking
+
+On Qwen3.6 or Qwen4, add `"chat_template_kwargs": {"enable_thinking": true}`
+to the JSON body. In the OpenAI Python client, pass
+`extra_body={"chat_template_kwargs": {"enable_thinking": True}}` to
+`chat.completions.create`. Unsupported templates return 400 before streaming.
+
+Read `message.reasoning_content` separately from the answer in
+`message.content`. Both count toward the completion limit. If the limit
+arrives during reasoning, the message has null content and the choice has
+`finish_reason: "length"`. Repetition guards start over for the answer.
+When sampling, thinking defaults to temperature 1 and top-p 0.95, with
+presence penalty 1.5 for Qwen3.6 and 0 for Qwen4. You can override them.
+
+Send the full assistant message back with your next user turn. Keeping
+reasoning in the prompt costs context but allows reuse when the rendered
+history starts with the exact tokens already processed. If the history
+changes, even to a different encoding of the same text, Swiftlet prefills
+from the start. `usage.prompt_tokens` counts tokens processed on this turn.
+
 ## Streaming
 
 Use `-N` to turn off curl's output buffering.
@@ -190,6 +212,7 @@ line ends each event. Read `data: ` lines as JSON until `data: [DONE]`.
 
 - Each `chat.completion.chunk` carries the request ID, model, creation
   time and one choice. Append `choices[0].delta.content` to build the text.
+  Thinking chunks carry `delta.reasoning_content` before any answer.
   Tool deltas carry `delta.tool_calls` with an `index` per call.
   `finish_reason` is null while output is arriving.
 - Ignore comment lines. The server sends `: ping` after 15 seconds and

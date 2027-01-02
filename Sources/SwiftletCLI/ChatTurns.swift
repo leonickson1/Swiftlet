@@ -11,13 +11,16 @@ struct InvalidChatStdin: Error, Equatable, CustomStringConvertible {
 }
 
 /// Collect positional turns after the model directory. The caller reads flag values.
-func parseChatTurns(_ arguments: ArraySlice<String>) throws -> [String] {
+func parseChatTurns(_ arguments: ArraySlice<String>) throws -> (turns: [String], thinking: Bool) {
     var args = arguments.makeIterator()
     var turns: [String] = []
+    var thinking = false
     while let arg = args.next() {
         switch arg {
         case "--max-new", "--cache-gb", "--system":
             _ = args.next()
+        case "--think":
+            thinking = true
         case "--greedy":
             continue
         default:
@@ -25,7 +28,20 @@ func parseChatTurns(_ arguments: ArraySlice<String>) throws -> [String] {
             turns.append(arg)
         }
     }
-    return turns
+    return (turns, thinking)
+}
+
+/// Save the answer pipe before routing process-wide diagnostics to stderr.
+/// This is only used by the standalone chat command, never by the library.
+func reserveAnswerOutput() throws -> FileHandle {
+    fflush(stdout)
+    let fd = dup(STDOUT_FILENO)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    guard dup2(STDERR_FILENO, STDOUT_FILENO) >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    return output
 }
 
 /// Decode piped stdin bytes as UTF-8, failing cleanly on invalid byte sequences.

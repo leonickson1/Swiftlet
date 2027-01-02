@@ -80,14 +80,16 @@ struct ChatRequest: Decodable {
         let content: ChatContent
         let tool_calls: [ChatToolCall]?
         let tool_call_id: String?
+        let reasoning_content: String?
 
-        private enum CodingKeys: CodingKey { case role, content, tool_calls, tool_call_id }
+        private enum CodingKeys: CodingKey { case role, content, tool_calls, tool_call_id, reasoning_content }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             role = try c.decode(String.self, forKey: .role)
             tool_calls = try c.decodeIfPresent([ChatToolCall].self, forKey: .tool_calls)
             tool_call_id = try c.decodeIfPresent(String.self, forKey: .tool_call_id)
+            reasoning_content = try c.decodeIfPresent(String.self, forKey: .reasoning_content)
             // Some clients omit content on a call instead of sending null.
             if role == "assistant", tool_calls?.isEmpty == false, !c.contains(.content) {
                 content = ChatContent()
@@ -134,6 +136,26 @@ struct ChatRequest: Decodable {
     let logprobs: UnsupportedFieldValue?
     let top_logprobs: UnsupportedFieldValue?
     let logit_bias: UnsupportedFieldValue?
+    let chat_template_kwargs: [String: Bool]?
+    var thinking: Bool { chat_template_kwargs?["enable_thinking"] == true }
+
+    func generationOptions(qwen4: Bool, seed: UInt64?) -> SwiftletSession.GenerationOptions {
+        var o = SwiftletSession.GenerationOptions.chat(
+            thinking: thinking, qwen4: qwen4, greedy: (temperature ?? 1) <= 0)
+        if let t = temperature, t > 0 { o.temperature = t }
+        if let p = top_p { o.topP = p }
+        if let p = presence_penalty { o.presencePenalty = p }
+        if let p = frequency_penalty { o.frequencyPenalty = p }
+        if let n = requestedNGram { o.noRepeatNGram = max(0, n) }
+        if let m = min_tokens {
+            // A client's own minimum is a hard floor, with no early stop.
+            o.minNew = max(0, m)
+            o.earlyStopProbability = nil
+        }
+        o.stopSequences = stop?.values ?? []
+        o.seed = seed
+        return o
+    }
 }
 
 /// Inspect only the top level and response_format.type. Nested schemas and
@@ -530,7 +552,15 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
 /// `logprobs`, `top_logprobs`, `logit_bias`) unless they ask for nothing.
 /// Decided alongside `requestedMaxNew`, before the prompt is rendered or a
 /// streaming 200 head goes on the wire.
-@Sendable func refuseUnsupportedFields(_ request: ChatRequest) throws {
+@Sendable func refuseUnsupportedFields(_ request: ChatRequest, supportsThinking: Bool = true) throws {
+    if let key = request.chat_template_kwargs?.keys.sorted().first(where: { $0 != "enable_thinking" }) {
+        let param = "chat_template_kwargs.\(key)"
+        throw RequestRefusal(status: .badRequest, description: "unsupported field \(param)", param: param)
+    }
+    if request.thinking && !supportsThinking {
+        throw RequestRefusal(status: .badRequest, description: UnsupportedThinking().description,
+                             param: "chat_template_kwargs.enable_thinking")
+    }
     switch request.response_format {
     case nil:
         break
@@ -722,19 +752,20 @@ struct RequestRefusal: Swift.Error, CustomStringConvertible, Equatable {
     id: String, text: String?, delta: String?, finish: String?,
     usage: (prompt: Int, completion: Int)? = nil,
     calls: [ChatToolCall] = [], firstIndex: Int = 0,
-    model: String = modelName
+    reasoning: String? = nil, model: String = modelName
 ) -> [String: Any] {
     var choice: [String: Any] = ["index": 0]
     if let text {
         var message: [String: Any] = ["role": "assistant", "content": text]
-        if !calls.isEmpty {
-            message["tool_calls"] = calls.map { $0.payload() }
-            if text.isEmpty { message["content"] = NSNull() }
-        }
+        if let reasoning { message["reasoning_content"] = reasoning }
+        if !calls.isEmpty { message["tool_calls"] = calls.map { $0.payload() } }
+        if text.isEmpty && (reasoning != nil || !calls.isEmpty) { message["content"] = NSNull() }
         choice["message"] = message
     }
     if let delta {
-        if calls.isEmpty {
+        if let reasoning {
+            choice["delta"] = ["reasoning_content": reasoning]
+        } else if calls.isEmpty {
             choice["delta"] = ["content": delta]
         } else {
             choice["delta"] = ["tool_calls": calls.enumerated().map {
@@ -921,7 +952,7 @@ final class HTTPHandler: ChannelInboundHandler {
         let seed: UInt64?
         do {
             request = try JSONDecoder().decode(ChatRequest.self, from: data)
-            try refuseUnsupportedFields(request)
+            try refuseUnsupportedFields(request, supportsThinking: session.supportsThinking)
             prompt = try request.prompt(foldDeveloperRole: foldDeveloperRole)
             maxNew = try requestedMaxNew(request)
             seed = try requestedSeed(request)
@@ -967,24 +998,7 @@ final class HTTPHandler: ChannelInboundHandler {
             }
         }
 
-        let options: SwiftletSession.GenerationOptions = {
-            var o = SwiftletSession.GenerationOptions()
-            if let t = request.temperature {
-                if t <= 0 { o = .greedy } else { o.temperature = t }
-            }
-            if let p = request.top_p { o.topP = p }
-            if let p = request.presence_penalty { o.presencePenalty = p }
-            if let p = request.frequency_penalty { o.frequencyPenalty = p }
-            if let n = request.requestedNGram { o.noRepeatNGram = max(0, n) }
-            if let m = request.min_tokens {
-                // A client's own minimum is a hard floor, with no early stop.
-                o.minNew = max(0, m)
-                o.earlyStopProbability = nil
-            }
-            o.stopSequences = request.stop?.values ?? []
-            o.seed = seed
-            return o
-        }()
+        let options = request.generationOptions(qwen4: session.config.isQwen4, seed: seed)
 
         // Agent clients (OpenCode etc.) send multi-thousand-token prompts, so
         // prefill can run minutes with no output. SSE comment heartbeats keep
@@ -1056,13 +1070,29 @@ final class HTTPHandler: ChannelInboundHandler {
                             }
                         }
                     }
+                    var split = session.thinkingStream(enabled: request.thinking)
+                    var reasoning = ""
+                    func emit(_ part: ThinkingStream.Delta) {
+                        if !part.reasoning.isEmpty {
+                            if streaming {
+                                writeSSE(completionPayload(id: id, text: nil, delta: "", finish: nil,
+                                                           reasoning: part.reasoning, model: modelName))
+                            } else {
+                                reasoning += part.reasoning
+                            }
+                        }
+                        // Never parse a tool example in the reasoning as a call.
+                        if !part.content.isEmpty { send(output.consume(part.content)) }
+                    }
                     for try await delta in session.streamChat(
                         prompt: prompt, maxNew: maxNew, options: options,
                         cancellation: cancellation
                     ) {
-                        send(output.consume(delta))
+                        emit(split.consume(delta))
                     }
+                    emit(split.finish())
                     send(output.finish())
+                    let fullReasoning = request.thinking ? reasoning : nil
                     let fullText = output.text
                     let calls = output.calls
                     let m = session.lastMetrics
@@ -1105,7 +1135,8 @@ final class HTTPHandler: ChannelInboundHandler {
                         } else {
                             let data = jsonData(completionPayload(
                                 id: id, text: fullText, delta: nil, finish: finishReason,
-                                usage: (m.promptTokens, m.generatedTokens), calls: calls, model: modelName))
+                                usage: (m.promptTokens, m.generatedTokens), calls: calls,
+                                reasoning: fullReasoning, model: modelName))
                             var head = HTTPResponseHead(version: .http1_1, status: .ok)
                             head.headers.add(name: "Content-Type", value: "application/json")
                             head.headers.add(name: "Content-Length", value: String(data.count))

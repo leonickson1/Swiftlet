@@ -8,6 +8,82 @@ import SwiftletCore
         try JSONDecoder().decode(ChatRequest.self, from: Data(json.utf8))
     }
 
+    @Test func thinkingDefaultsHistoryAndOverrides() throws {
+        let off = try decode(#"{"messages":[]}"#)
+        let disabled = try decode(#"{"messages":[],"chat_template_kwargs":{"enable_thinking":false}}"#)
+        for r in [off, disabled] {
+            #expect(!r.thinking)
+            try refuseUnsupportedFields(r, supportsThinking: false)
+            #expect(r.generationOptions(qwen4: true, seed: nil).temperature == 0.7)
+            #expect(r.generationOptions(qwen4: false, seed: nil).topP == 0.8)
+        }
+        let on = try decode(#"""
+        {"messages":[{"role":"assistant","content":"42","reasoning_content":"draft"}],
+         "chat_template_kwargs":{"enable_thinking":true}}
+        """#)
+        try refuseUnsupportedFields(on)
+        #expect(throws: RequestRefusal.self) { try refuseUnsupportedFields(on, supportsThinking: false) }
+        guard case .structured(let messages, nil, true) = try on.prompt(foldDeveloperRole: true)
+        else { Issue.record("expected thinking template"); return }
+        #expect(messages.first?["reasoning_content"] as? String == "draft")
+        let defaults = on.generationOptions(qwen4: false, seed: nil)
+        #expect(defaults.temperature == 1 && defaults.topP == 0.95 && defaults.topK == 20)
+        #expect(defaults.presencePenalty == 1.5)
+        #expect(on.generationOptions(qwen4: true, seed: nil).presencePenalty == 0)
+
+        let greedy = try decode(#"""
+        {"messages":[], "chat_template_kwargs":{"enable_thinking":true}, "temperature":0}
+        """#).generationOptions(qwen4: false, seed: nil)
+        #expect(greedy.temperature == 0 && greedy.presencePenalty == 0)
+
+        let explicit = try decode(#"""
+        {"messages":[],"chat_template_kwargs":{"enable_thinking":true},
+         "temperature":0,"top_p":0.4,"presence_penalty":0.25,"frequency_penalty":0.1}
+        """#).generationOptions(qwen4: true, seed: 8)
+        #expect(explicit.temperature == 0 && explicit.topP == 0.4 && explicit.seed == 8)
+        #expect(explicit.presencePenalty == 0.25 && explicit.frequencyPenalty == 0.1)
+    }
+
+    @Test func refusesTemplateOptionsByName() {
+        for (value, field) in [
+            (#"{"preserve_thinking":true,"enable_thinking":false}"#, ".preserve_thinking"),
+            (#"{"effort":"high"}"#, ".effort"),
+            (#"{"enable_thinking":1}"#, ".enable_thinking"),
+            (#"{"enable_thinking":null}"#, ".enable_thinking"),
+            ("[]", ""),
+        ] {
+            do {
+                try refuseUnsupportedFields(decode(#"{"messages":[],"chat_template_kwargs":\#(value)}"#))
+                Issue.record("accepted \(value)")
+            } catch {
+                let refusal = requestRefusal(for: error)
+                #expect(refusal.status == .badRequest)
+                #expect(refusal.param == "chat_template_kwargs" + field)
+            }
+        }
+    }
+
+    @Test func reasoningPayloadsKeepTheChannelsSeparate() throws {
+        func choice(_ text: String?, _ delta: String?, _ finish: String?) throws -> [String: Any] {
+            let json = completionPayload(id: "x", text: text, delta: delta, finish: finish,
+                                         reasoning: "draft", model: "tiny")
+            let choices = try #require(json["choices"] as? [[String: Any]])
+            return try #require(choices.first)
+        }
+        let chunk = try choice(nil, "", nil)
+        #expect(chunk["delta"] as? [String: String] == ["reasoning_content": "draft"])
+        #expect(chunk["finish_reason"] is NSNull)
+        let cutoff = try choice("", nil, "length")
+        #expect(cutoff["finish_reason"] as? String == "length")
+        let partial = try #require(cutoff["message"] as? [String: Any])
+        #expect(partial["content"] is NSNull)
+        #expect(partial["reasoning_content"] as? String == "draft")
+        let complete = try choice("42", nil, "stop")
+        let message = try #require(complete["message"] as? [String: String])
+        #expect(message["reasoning_content"] == "draft")
+        #expect(message["content"] == "42")
+    }
+
     @Test func plainStringContent() throws {
         let r = try decode(
             #"{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"stream":true,"max_tokens":512,"temperature":0.7}"#
