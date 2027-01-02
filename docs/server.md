@@ -104,6 +104,33 @@ for the assistant's text. A tool-only reply has `content: null` and
 `message.tool_calls`. See [Streaming](#streaming) for finish reasons and
 token counts.
 
+**GET /v1/cache/stats** reads the expert cache without interrupting a
+reply or clearing the conversation. It waits for the current generation
+or startup fill batch to finish. Other clients can still reach the server.
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/cache/stats
+```
+
+```json
+{
+  "budget_gb": 0.4, "configured_budget_gb": 2,
+  "resident_experts": 96, "total_experts": 10240,
+  "hits": 288, "misses": 96, "hit_rate": 0.75,
+  "startup_fill": {"state": "done", "filled": 0}
+}
+```
+
+Both budgets are in GiB. Here memory pressure shrank the cache after
+startup. A resize replaces the cache, resetting its residents, counters
+and fill count. `total_experts` is layers × experts per layer.
+`hit_rate` is hits divided by all lookups, or 0 before the first lookup.
+
+The startup pass can be `disabled` (`--no-startup-fill`), `running`,
+`done` or `failed`. `filled` counts experts loaded by that pass into the
+current cache, including any later evicted. Without an expert cache the
+state is `unavailable` and all numbers except `configured_budget_gb` are 0.
+
 **POST /v1/cache/flush** cancels an active generation, waits for the
 conversation reset and returns `{"status":"ok","flushed":true}`. The body
 is ignored. The model stays loaded. This affects every client.

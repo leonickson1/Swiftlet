@@ -125,6 +125,15 @@ public final class ExpertCache {
 
     public var slotCount: Int { maxSlots }
     public var allocatedSlots: Int { slots.count }
+
+    /// Free slots and prefetches without usable bytes aren't residents.
+    /// Check completed reads without waiting for or retiring a batch.
+    var residentCount: Int {
+        keyToSlot.count - inFlight.values.count {
+            $0.group.wait(timeout: .now()) != .success || $0.failed
+        }
+    }
+
     public var logicalBytes: Int { slots.count * stride }
     public var allocatedBytes: Int { physicalBudget.allocatedBytes }
     public var budgetBytes: Int { physicalBudget.limitBytes }

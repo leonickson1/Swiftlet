@@ -15,6 +15,87 @@ import Testing
             budgetBytes: ExpertCacheTests.budget(slots: slots, container: container))
     }
 
+    private func session(for model: QwenMetalModel, at dir: URL) -> SwiftletSession {
+        SwiftletSession(
+            testingModel: model, modelDir: dir,
+            encodeText: { _ in [] }, decodeTokens: { _ in "" },
+            renderMessages: { _ in [] }, cacheBudgetGB: 1)
+    }
+
+    @Test(.enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"))
+    func statsFollowTrafficFillAndPressure() async throws {
+        let out = try ExpertCacheTests.repackedTiny()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let model = try QwenMetalModel(modelDir: out, cacheBudgetGB: 1)
+        let session = session(for: model, at: out)
+        let cache = try #require(model.expertCache)
+
+        _ = try cache.buffers(layer: 0, experts: [0, 1])
+        _ = try cache.buffers(layer: 0, experts: [1])
+        var stats = await session.cacheStats()
+        #expect(stats.fillState == .disabled)
+        #expect(stats.totalExperts == 64)
+        #expect(stats.residentExperts == 2)
+        #expect(stats.hits == 1 && stats.misses == 2)
+        #expect(stats.hitRate == 1.0 / 3.0)
+
+        session.startStartupCacheFill(batchExperts: 1)
+        // Each snapshot queues behind at least one batch until the fill ends.
+        for _ in 0...stats.totalExperts {
+            stats = await session.cacheStats()
+            #expect(stats.residentExperts == 2 + stats.startupFilled)
+            if stats.fillState != .running { break }
+        }
+        #expect(stats.fillState == .done)
+        #expect(stats.startupFilled == 62)
+        #expect(stats.hits == 1 && stats.misses == 2)
+
+        session.handleMemoryPressure(.warning)
+        stats = await session.cacheStats()
+        #expect(stats.configuredBudgetGB == 1)
+        #expect(stats.budgetGB == SwiftletSession.pressureShrinkGB)
+        #expect(stats.residentExperts == 0 && stats.totalExperts == 64)
+        #expect(stats.hits == 0 && stats.misses == 0 && stats.hitRate == 0)
+        #expect(stats.fillState == .done && stats.startupFilled == 0)
+
+        session.handleMemoryPressure(.normal)
+        stats = await session.cacheStats()
+        #expect(stats.budgetGB == 1)
+
+        // Force the next cache open to fail. The existing cache stays installed.
+        try FileManager.default.removeItem(at: out.appendingPathComponent("packed_experts/layout.json"))
+        session.handleMemoryPressure(.warning)
+        stats = await session.cacheStats()
+        #expect(stats.budgetGB == 1)
+    }
+
+    @Test(.enabled(if: MetalSupport.isAvailable, "no usable Metal GPU"))
+    func statsExcludeFreeSlotsAfterFailedFill() async throws {
+        let out = try ExpertCacheTests.repackedTiny()
+        defer { try? FileManager.default.removeItem(at: out) }
+        let model = try QwenMetalModel(modelDir: out, cacheBudgetGB: 1)
+        let session = session(for: model, at: out)
+        let cache = try #require(model.expertCache)
+        let file = out.appendingPathComponent("packed_experts/layer_00.bin")
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 0)
+        try handle.close()
+
+        session.startStartupCacheFill(batchExperts: 4)
+        let stats = await session.cacheStats()
+        #expect(stats.fillState == .failed)
+        #expect(cache.allocatedSlots == 4)
+        #expect(stats.residentExperts == 0 && stats.startupFilled == 0)
+
+        // An unreadable prefetch reserves keys until reaped. Neither its
+        // pending reads nor the failed batch should count as residents.
+        try cache.prefetch(layer: 0, experts: [0, 1])
+        #expect(cache.prefetchIssued == 2)
+        #expect(cache.residentCount == 0)
+        cache.drainPrefetches()
+        #expect(cache.residentCount == 0)
+    }
+
     /// A fill over a cache big enough for the whole container loads every
     /// blob, in order, and reports exhaustion as nil.
     @Test func fillsTheWholeContainerWhenItFits() throws {
