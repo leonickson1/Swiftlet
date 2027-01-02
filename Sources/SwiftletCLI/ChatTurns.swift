@@ -32,7 +32,7 @@ func parseChatTurns(_ arguments: ArraySlice<String>) throws -> (turns: [String],
 }
 
 /// Save the answer pipe before routing process-wide diagnostics to stderr.
-/// This is only used by the standalone chat command, never by the library.
+/// This is only used by the standalone chat and bench commands, never by the library.
 func reserveAnswerOutput() throws -> FileHandle {
     fflush(stdout)
     let fd = dup(STDOUT_FILENO)

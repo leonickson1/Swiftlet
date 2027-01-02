@@ -101,6 +101,7 @@ class CommandFailures(unittest.TestCase):
                 ("swiftlet", ["generate", missing, "--ids", "1"], "generate failed:"),
                 ("swiftlet", ["generate", missing, "--prompts-file", missing], "generate failed:"),
                 ("swiftlet", ["chat", missing], "chat failed:"),
+                ("swiftlet", ["bench", missing, "--json"], "bench failed:"),
                 ("swiftlet-repack", ["--source", missing, "--output", output], "install failed:"),
             ]
             for executable, arguments, diagnostic in cases:
@@ -271,7 +272,7 @@ class CommandFailures(unittest.TestCase):
                     self.assertIsNone(report["ngram_table_bytes"])
 
     def test_unknown_report_flags_leave_stdout_empty(self):
-        for arguments in (["sysinfo"], ["info", "qwen4-35b"]):
+        for arguments in (["sysinfo"], ["info", "qwen4-35b"], ["bench", "model"]):
             with self.subTest(arguments=arguments):
                 result = self.run_command("swiftlet", [*arguments, "--json", "--typo"])
                 self.assertEqual(result.returncode, 2)

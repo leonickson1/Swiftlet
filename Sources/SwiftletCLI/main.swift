@@ -629,6 +629,20 @@ case "verify" where args.count >= 4:
         FileHandle.standardError.write(Data("verify failed: \(error)\n".utf8))
         exit(1)
     }
+case "bench":
+    let options: BenchOptions
+    do {
+        options = try BenchOptions(args.dropFirst(2))
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+    do {
+        try await runBench(options)
+    } catch {
+        FileHandle.standardError.write(Data("bench failed: \(error)\n".utf8))
+        exit(1)
+    }
 case "sysinfo":
     do {
         let options = try parseSysinfoArguments(args.dropFirst(2))
@@ -720,6 +734,7 @@ default:
         "usage:",
         "  swiftlet info <model|model-dir> [--json]  model budget summary (\(ArchConfig.known.keys.sorted().joined(separator: " | ")))",
         "  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture",
+        "  swiftlet bench <model-dir> [--cache-gb 8] [--runs 3] [--json]",
         "  swiftlet sysinfo [--json]        machine details for benchmark reports",
         "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",
         "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
@@ -729,7 +744,7 @@ default:
         "                no turns in a terminal: interactive chat (/reset, /exit or Ctrl-D; Ctrl-C stops an answer;",
         "                \"\"\" on its own line starts and ends a multi-line turn)",
         "",
-        "  --json      for info and sysinfo: print one JSON object (snake_case keys, sizes in bytes)",
+        "  --json      for bench, info and sysinfo: print one JSON object (snake_case keys, sizes in bytes)",
         "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
         "  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)",
         "  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step",
