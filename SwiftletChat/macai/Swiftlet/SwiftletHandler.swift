@@ -60,12 +60,11 @@ final class SwiftletHandler: APIService {
             do {
                 let handler = try await connect()
                 handler.sendMessage(requestMessages, temperature: temperature) { result in
-                    if case .success(let text) = result, handler.lastFinishReason == "length" {
-                        completion(.success(text + Self.lengthNote))
+                    guard case .success(var text) = result else { return completion(result) }
+                    if handler.lastFinishReason == "length" {
+                        text += Self.lengthNote
                     }
-                    else {
-                        completion(result)
-                    }
+                    Task { @MainActor in completion(.success(text + Self.versionNote())) }
                 }
             }
             catch {
@@ -94,6 +93,10 @@ final class SwiftletHandler: APIService {
                     if handler.lastFinishReason == "length" {
                         continuation.yield(Self.lengthNote)
                     }
+                    let note = await Self.versionNote()
+                    if !note.isEmpty {
+                        continuation.yield(note)
+                    }
                     continuation.finish()
                 }
                 catch {
@@ -106,6 +109,11 @@ final class SwiftletHandler: APIService {
 
     private static var lengthNote: String {
         "\n\n_(The reply stopped at the \(SwiftletServer.maxTokens)-token limit. You can raise it in Settings > API Services > Swiftlet.)_"
+    }
+
+    @MainActor
+    private static func versionNote() -> String {
+        SwiftletServer.shared.takeVersionNotice().map { "\n\n_(\($0))_" } ?? ""
     }
 
     func fetchModels() async throws -> [AIModel] {
