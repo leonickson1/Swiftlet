@@ -96,6 +96,112 @@ final class SwiftletTests: XCTestCase {
         }
     }
 
+    // MARK: - Speed line
+
+    /// An empty store in memory on the model the app has loaded. A second copy of
+    /// the model would make the entities ambiguous for the app's own windows.
+    @MainActor
+    private func makeContext() throws -> NSManagedObjectContext {
+        let container = NSPersistentContainer(
+            name: "test", managedObjectModel: PersistenceController.shared.container.managedObjectModel)
+        container.persistentStoreDescriptions.first?.url = URL(fileURLWithPath: "/dev/null")
+        var failure: Error?
+        container.loadPersistentStores { failure = $1 }
+        if let failure { throw failure }
+        let context = container.viewContext
+        // The context does not keep its container.
+        addTeardownBlock { _ = container }
+        return context
+    }
+
+    private func stubHandler(_ body: String, status: Int = 200, hang: Bool = false) -> ChatGPTHandler {
+        StubProtocol.reply = (status, body, hang)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubProtocol.self]
+        return ChatGPTHandler(
+            config: APIServiceConfig(
+                name: "chatgpt", apiUrl: URL(string: "http://stub.invalid/v1/chat/completions")!, apiKey: "", model: "m"),
+            session: URLSession(configuration: configuration))
+    }
+
+    private let deltaEvent = #"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}"# + "\n\n"
+    private let usageEvent = #"data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}],"#
+        + #""usage":{"completion_tokens":1}}"# + "\n\n"
+
+    func testStreamedReplyKeepsItsStats() async throws {
+        let handler = stubHandler(deltaEvent + usageEvent + "data: [DONE]\n\n")
+        let text = try await collect(handler.sendMessageStream([], temperature: 0))
+        XCTAssertEqual(text, "Hi")
+        XCTAssertEqual(handler.lastReplyStats?.tokens, 1)
+        XCTAssertNil(handler.lastReplyStats?.tokensPerSecond)
+        XCTAssertNotNil(handler.lastReplyStats?.secondsToFirstToken)
+    }
+
+    func testFailedReplyHasNoStats() async throws {
+        for handler in [stubHandler("busy", status: 500), stubHandler(deltaEvent + "data: {broken\n\n")] {
+            do {
+                _ = try await collect(handler.sendMessageStream([], temperature: 0))
+                XCTFail("expected an error")
+            }
+            catch {}
+            XCTAssertNil(handler.lastReplyStats)
+        }
+    }
+
+    func testCancelledReplyHasNoStats() async throws {
+        let handler = stubHandler(deltaEvent, hang: true)
+        var parts = try await handler.sendMessageStream([], temperature: 0).makeAsyncIterator()
+        let first = try await parts.next()
+        XCTAssertEqual(first, "Hi")
+        handler.cancelCurrentRequest()
+        _ = try? await parts.next()
+        XCTAssertNil(handler.lastReplyStats)
+    }
+
+    @MainActor
+    func testOnlyAFinishedReplyShowsStats() async throws {
+        let context = try makeContext()
+        for ending in [FakeService.Ending.finish, .fail, .cancel] {
+            let chat = ChatEntity(context: context)
+            chat.id = UUID()
+            chat.name = "Speed"
+            chat.systemMessage = ""
+            chat.gptModel = "m"
+            let question = MessageEntity(context: context)
+            question.body = "Hello?"
+            question.own = true
+            question.sequence = chat.nextSequence()
+            question.timestamp = Date()
+            question.chat = chat
+            chat.addToMessages(question)
+
+            let manager = MessageManager(apiService: FakeService(ending: ending), viewContext: context)
+            let done = expectation(description: "\(ending)")
+            manager.sendMessageStream("Hello?", in: chat, contextSize: 10) { _ in done.fulfill() }
+            if ending == .cancel {
+                while chat.lastMessage?.own != false { try await Task.sleep(nanoseconds: 10_000_000) }
+                manager.cancelCurrentRequest()
+            }
+            await fulfillment(of: [done], timeout: 30)
+
+            let reply = try XCTUnwrap(chat.lastMessage)
+            XCTAssertFalse(reply.own)
+            XCTAssertEqual(reply.replyStats, ending == .finish ? FakeService.stats : nil, "\(ending)")
+            XCTAssertNil(question.replyStats)
+        }
+    }
+
+    /// Chats saved before the speed line have nothing, or nothing readable, in `messageParts`.
+    @MainActor
+    func testMessagesWithoutStatsStillLoad() throws {
+        let context = try makeContext()
+        let message = MessageEntity(context: context)
+        message.body = "Saved earlier"
+        XCTAssertNil(message.replyStats)
+        message.messageParts = Data("not json".utf8)
+        XCTAssertNil(message.replyStats)
+    }
+
     // MARK: - Live, against a real model
 
     private func liveModel() throws -> String {
@@ -255,6 +361,53 @@ final class SwiftletTests: XCTestCase {
             guard case .exited(let code, _) = error else { return XCTFail("\(error)") }
             XCTAssertEqual(code, 5)
             XCTAssertTrue(error.localizedDescription.contains("expert cache"), error.localizedDescription)
+        }
+    }
+}
+
+/// Answers every request with a fixed body; `hang` leaves the response open.
+private final class StubProtocol: URLProtocol {
+    static var reply = (status: 200, body: "", hang: false)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: Self.reply.status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(Self.reply.body.utf8))
+        if !Self.reply.hang { client?.urlProtocolDidFinishLoading(self) }
+    }
+
+    override func stopLoading() {}
+}
+
+private struct FakeService: APIService {
+    enum Ending { case finish, fail, cancel }
+    static let stats = ReplyStats(tokens: 2, tokensPerSecond: 4, secondsToFirstToken: 1)
+
+    let ending: Ending
+    let name = "fake"
+    let baseURL = URL(string: "http://stub.invalid")!
+    // Set even when the reply does not finish: MessageManager must not ask for it then.
+    var lastReplyStats: ReplyStats? { Self.stats }
+
+    func sendMessage(_ requestMessages: [[String: String]], temperature: Float,
+                     completion: @escaping (Result<String, APIError>) -> Void) {
+        completion(.failure(.invalidResponse))
+    }
+
+    func sendMessageStream(_ requestMessages: [[String: String]], temperature: Float) async throws
+        -> AsyncThrowingStream<String, Error>
+    {
+        AsyncThrowingStream { continuation in
+            continuation.yield("Hi")
+            switch ending {
+            case .finish: continuation.finish()
+            case .fail: continuation.finish(throwing: APIError.invalidResponse)
+            case .cancel: break
+            }
         }
     }
 }

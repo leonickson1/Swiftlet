@@ -29,6 +29,7 @@ struct TabGeneralSettingsView: View {
     @AppStorage("preferredColorScheme") private var preferredColorSchemeRaw: Int = 0
     @AppStorage("codeFont") private var codeFont: String = AppConstants.firaCode
     @AppStorage("showAssistantNameInSidebar") private var showAssistantNameInSidebar: Bool = true
+    @AppStorage("showReplyStats") private var showReplyStats: Bool = true
     @AppStorage(PersistenceController.iCloudSyncEnabledKey) private var iCloudSyncEnabled: Bool = false
     @AppStorage(SettingsIndicatorKeys.generalSeen) private var generalSettingsSeen: Bool = false
     @Environment(\.colorScheme) private var systemColorScheme
@@ -198,6 +199,21 @@ struct TabGeneralSettingsView: View {
                             .gridCellAnchor(.top)
 
                             Toggle("Show assistant name", isOn: $showAssistantNameInSidebar)
+                                .toggleStyle(.switch)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        Divider()
+
+                        GridRow {
+                            HStack {
+                                Text("Replies")
+                                Spacer()
+                            }
+                            .frame(width: 120)
+                            .gridCellAnchor(.top)
+
+                            Toggle("Show speed and token count", isOn: $showReplyStats)
                                 .toggleStyle(.switch)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }

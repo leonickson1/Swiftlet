@@ -94,7 +94,8 @@ class MessageManager: ObservableObject {
             guard let self = self else { return }
             defer { self.streamTask = nil }
             do {
-                let stream = try await apiService.sendMessageStream(requestMessages, temperature: temperature)
+                let service = apiService
+                let stream = try await service.sendMessageStream(requestMessages, temperature: temperature)
                 var accumulatedResponse = ""
                 var deferImageResponse = false
                 var streamingMessage: MessageEntity?
@@ -166,6 +167,12 @@ class MessageManager: ObservableObject {
                 }
                 else {
                     self.addMessageToChat(chat: chat, message: accumulatedResponse)
+                }
+
+                // Only a reply that finished gets the speed line.
+                if let reply = chat.lastMessage, !reply.own {
+                    reply.replyStats = service.lastReplyStats
+                    chat.objectWillChange.send()
                 }
 
                 chat.waitingForResponse = false

@@ -15,6 +15,7 @@ final class SwiftletHandler: APIService {
     /// For the Swiftlet service, the "model" is the path of a model folder.
     private let modelPath: String
     private var inner: ChatGPTHandler?
+    var lastReplyStats: ReplyStats? { inner?.lastReplyStats }
 
     /// Local generation can take minutes on a long reply; the server sends
     /// heartbeats while it reads the prompt, so only a long silence fails.
