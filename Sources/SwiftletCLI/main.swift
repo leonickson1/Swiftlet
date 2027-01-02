@@ -296,7 +296,11 @@ func loadInferenceModel(_ url: URL) throws -> any InferenceModel {
 }
 
 /// End-to-end text generation on the CPU reference runtime.
-func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawIds: [Int]?) async throws {
+/// `sampling` nil takes the top token at every step.
+func runGenerate(
+    modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawIds: [Int]?,
+    sampling: SwiftletSession.GenerationOptions?
+) async throws {
     let url = URL(fileURLWithPath: modelDir)
     FileHandle.standardError.write(Data("loading tokenizer + model...\n".utf8))
     let tokenizer: Tokenizer? = rawIds == nil ? try await AutoTokenizer.from(modelFolder: url) : nil
@@ -367,6 +371,8 @@ func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawI
     }
 
     var generated: [Int] = []
+    var generatedCounts: [Int: Int] = [:]
+    var samplerRNG = SwiftletSession.SamplerRNG(seed: sampling?.seed)
     var printed = ""
     var decodeMetal = MetalStepAggregate()
     // S3c: the CLI's own per-token work sits in the bench's "wall" too;
@@ -377,10 +383,17 @@ func runGenerate(modelDir: String, prompt: String, maxNew: Int, chat: Bool, rawI
     for _ in 0..<admittedMaxNew {
         let argmaxStart = ProcessInfo.processInfo.systemUptime
         var best = 0
-        for v in 1..<model.config.vocabSize where logits[v] > logits[best] { best = v }
+        if let sampling {
+            best = SwiftletSession.sample(
+                logits, vocabSize: model.config.vocabSize, options: sampling,
+                generated: generated[...], seen: generatedCounts, suppressedIds: [], rng: &samplerRNG)
+        } else {
+            for v in 1..<model.config.vocabSize where logits[v] > logits[best] { best = v }
+        }
         cliArgmaxSeconds += ProcessInfo.processInfo.systemUptime - argmaxStart
         if eos.contains(best) { break }
         generated.append(best)
+        generatedCounts[best, default: 0] += 1
         let detokStart = ProcessInfo.processInfo.systemUptime
         if let tokenizer {
             // Reprint only the stable delta so multi-byte tokens render
@@ -469,7 +482,7 @@ func lookaheadSummary(_ metal: QwenMetalModel) -> String? {
 /// `interactive` reads the turns from the terminal instead of `turns`.
 func runChat(
     modelDir: String, turns: [String], interactive: Bool, maxNew: Int, cacheGB: Double,
-    greedy: Bool, thinking: Bool, system: String?
+    sampling: SamplingFlags, thinking: Bool, system: String?
 ) async throws {
     // Session and Metal startup, prompt echoes and stop diagnostics all use
     // print(). Keep them off a --think answer pipe from the very first byte.
@@ -485,8 +498,7 @@ func runChat(
     if thinking && !session.supportsThinking { throw UnsupportedThinking() }
     var messages: [[String: String]] = []
     if let system { messages.append(["role": "system", "content": system]) }
-    let options = SwiftletSession.GenerationOptions.chat(
-        thinking: thinking, qwen4: session.config.isQwen4, greedy: greedy)
+    let options = sampling.chatOptions(thinking: thinking, qwen4: session.config.isQwen4)
 
     func answer(cancellation: GenerationCancellation? = nil) async throws -> [String: String] {
         let prompt: SwiftletSession.ChatPrompt = thinking
@@ -608,6 +620,16 @@ func numericFlag<T: LosslessStringConvertible & Comparable>(
     }
 }
 
+/// Parses the sampling flags, or names the bad one on stderr and exits 2.
+func samplingFlags(_ args: [String]) -> SamplingFlags {
+    do {
+        return try SamplingFlags(args)
+    } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(2)
+    }
+}
+
 let args = CommandLine.arguments
 let command = args.count >= 2 ? args[1] : "help"
 switch command {
@@ -666,6 +688,7 @@ case "dump-tensor" where args.count >= 5:
         exit(1)
     }
 case "generate" where args.count >= 3 && flagValue(args, "--prompts-file") != nil:
+    _ = samplingFlags(args)
     do {
         try await runSuite(
             modelDir: args[2],
@@ -684,7 +707,8 @@ case "generate" where args.count >= 3:
             prompt: flagValue(args, "--prompt") ?? "The fieldfare is a bird that",
             maxNew: numericFlag("--max-new", default: 32, in: 1...Int.max),
             chat: args.contains("--chat"),
-            rawIds: flagValue(args, "--ids").map { $0.split(separator: ",").compactMap { Int($0) } }
+            rawIds: flagValue(args, "--ids").map { $0.split(separator: ",").compactMap { Int($0) } },
+            sampling: samplingFlags(args).generateOptions
         )
     } catch {
         FileHandle.standardError.write(Data("generate failed: \(error)\n".utf8))
@@ -695,6 +719,7 @@ case "chat" where args.count >= 3:
         let (parsedTurns, thinking) = try parseChatTurns(args.dropFirst(3))
         let maxNew = numericFlag("--max-new", default: 256, in: 1...Int.max)
         let cacheGB = numericFlag("--cache-gb", default: 8, in: cacheGBRange)
+        let sampling = samplingFlags(args)
         let interactive = parsedTurns.isEmpty && isatty(STDIN_FILENO) != 0
         let pipedStdin = try readPipedStdin()
         let turns = buildChatTurns(parsedTurns, stdin: pipedStdin)
@@ -704,7 +729,7 @@ case "chat" where args.count >= 3:
             interactive: interactive,
             maxNew: maxNew,
             cacheGB: cacheGB,
-            greedy: args.contains("--greedy"),
+            sampling: sampling,
             thinking: thinking,
             system: flagValue(args, "--system")
         )
@@ -722,14 +747,16 @@ default:
         "  swiftlet verify <model-dir> <fixtures.safetensors>   compare CPU forward vs mlx fixture",
         "  swiftlet sysinfo [--json]        machine details for benchmark reports",
         "  swiftlet dump-tensor <model-dir> <module-path> <out.safetensors>   dequantized f32 weights of one module",
-        "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
+        "  swiftlet generate <model-dir> --prompt \"...\" [--max-new 32] [--chat] [--temperature 0.7] [--top-p 0.8] [--seed N] [--gpu] [--cache-gb 8] [--prefill-chunk 512] [--lazy] [--trace-steps out.jsonl]",
         "  swiftlet generate <model-dir> --gpu --prompts-file suite.jsonl [--answers out.jsonl] [--trace-steps out.jsonl] [--max-new 256] [--cache-gb 8]",
-        "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--think] [--system \"...\"]",
+        "  swiftlet chat <model-dir> [\"turn\" ...] [--max-new 256] [--cache-gb 8] [--greedy] [--temperature 0.7] [--top-p 0.8] [--seed N] [--think] [--system \"...\"]",
         "                piped stdin becomes the prompt, or is appended to the last turn",
         "                no turns in a terminal: interactive chat (/reset, /exit or Ctrl-D; Ctrl-C stops an answer;",
         "                \"\"\" on its own line starts and ends a multi-line turn)",
         "",
         "  --json      for info and sysinfo: print one JSON object (snake_case keys, sizes in bytes)",
+        "  --temperature, --top-p  sampling settings; a temperature of 0 or less is greedy. generate is greedy unless one of these or --seed is given",
+        "  --seed      integer; the same seed, prompt and settings give the same tokens",
         "  --gpu       Metal runtime; on a .qpack container experts stream through a bounded cache",
         "  --cache-gb  expert cache budget, default 8 (note: swiftlet-server defaults to 2)",
         "  --lazy      CPU path only: ~3 GB peak instead of ~10-14 GB, slower per step",

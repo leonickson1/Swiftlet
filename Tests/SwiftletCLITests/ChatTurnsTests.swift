@@ -5,7 +5,7 @@ import Testing
 @Suite struct ChatTurnsTests {
     @Test func flagsAndValuesAreNotTurns() throws {
         let args = ["hi", "--system", "be brief", "--greedy", "next", "--max-new", "64",
-                    "--cache-gb", "0.5", "-1"]
+                    "--cache-gb", "0.5", "--temperature", "0.2", "--top-p", "0.9", "--seed", "7", "-1"]
         #expect(try parseChatTurns(args[...]).turns == ["hi", "next", "-1"])
     }
 

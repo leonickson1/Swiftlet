@@ -158,6 +158,45 @@ class CommandFailures(unittest.TestCase):
                 self.assertIn(f">>> {expected[-1]}\n", output)
                 self.assertEqual(output, chat(expected, ""))
 
+    def test_bad_sampling_flags_are_usage_errors(self):
+        cases = [
+            (["--temperature", "warm"], 'invalid value "warm" for --temperature'),
+            (["--temperature", "nan"], 'invalid value "nan" for --temperature'),
+            (["--top-p", "inf"], 'invalid value "inf" for --top-p'),
+            (["--seed", "1.5"], 'invalid value "1.5" for --seed'),
+            (["--seed", "9223372036854775808"], 'invalid value "9223372036854775808" for --seed'),
+            (["--seed"], "missing value for --seed"),
+            (["--greedy", "--temperature", "0.5"], "--greedy cannot be used with --temperature"),
+            (["--top-p", "0.5", "--greedy"], "--greedy cannot be used with --top-p"),
+        ]
+        for command in ("chat", "generate"):
+            for flags, diagnostic in cases:
+                with self.subTest(command=command, flags=flags):
+                    result = self.run_command("swiftlet", [command, str(TINY_MODEL), *flags])
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, diagnostic + "\n")
+        suite = self.run_command(
+            "swiftlet", ["generate", str(TINY_MODEL), "--prompts-file", "suite.jsonl", "--seed", "1"])
+        self.assertEqual(suite.returncode, 2, suite.stderr)
+        self.assertEqual(suite.stderr, "--prompts-file cannot be used with --seed\n")
+
+    def test_same_seed_gives_the_same_tokens(self):
+        for command in (["chat", str(TINY_MODEL), "hi"], ["generate", str(TINY_MODEL), "--ids", "40,41"]):
+            def run(*flags):
+                result = subprocess.run(
+                    [str(BIN_DIR / "swiftlet"), *command, "--max-new", "24", *flags],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            with self.subTest(command=command[0]):
+                sampling = ["--temperature", "1.5", "--top-p", "1"]
+                first = run(*sampling, "--seed", "7")
+                self.assertEqual(first, run(*sampling, "--seed", "7"))
+                self.assertNotEqual(first, run(*sampling, "--seed", "8"))
+
     def test_chat_empty_piped_input_asks_nothing(self):
         for stdin in ("", " \n\t\n"):
             with self.subTest(stdin=stdin):

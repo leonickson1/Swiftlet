@@ -587,12 +587,12 @@ public final class SwiftletSession: @unchecked Sendable {
     /// The sampler's randomness for one request: the system RNG by default, a
     /// SplitMix64 stream when the request supplied a seed. One instance lives
     /// for the whole generation, so each draw advances the seeded stream.
-    struct SamplerRNG: RandomNumberGenerator {
+    package struct SamplerRNG: RandomNumberGenerator {
         /// SplitMix64: tiny, well-distributed, and stable across releases —
         /// the same seed must pick the same tokens next month too.
         private var state: UInt64?
-        init(seed: UInt64?) { state = seed }
-        mutating func next() -> UInt64 {
+        package init(seed: UInt64?) { state = seed }
+        package mutating func next() -> UInt64 {
             guard var s = state else {
                 var system = SystemRandomNumberGenerator()
                 return system.next()
@@ -606,10 +606,6 @@ public final class SwiftletSession: @unchecked Sendable {
         }
     }
 
-    /// One sampled token. Presence penalty pushes down everything generated
-    /// so far; top-k/top-p/temperature otherwise standard. `generated` is the
-    /// ordered history, used only for the no-repeat-n-gram loop guard.
-    /// `rng` is the request's randomness source (see `SamplerRNG`).
     /// The probability the model gives to stopping now, over the tokens it
     /// may actually produce (suppressed ids excluded, as in `sample`).
     func eosProbability(_ logitsIn: [Float], suppressing ids: Set<Int>? = nil) -> Float {
@@ -627,15 +623,17 @@ public final class SwiftletSession: @unchecked Sendable {
         return total > 0 ? eos / total : 0
     }
 
-    private func sample(_ logitsIn: [Float], options: GenerationOptions,
-                        generated: ArraySlice<Int>, seen: [Int: Int], banEOS: Bool, suppressedIds: Set<Int>,
-                        rng: inout SamplerRNG) -> Int {
+    /// One sampled token. Presence penalty pushes down everything generated
+    /// so far; top-k/top-p/temperature otherwise standard. `generated` is the
+    /// ordered history, used only for the no-repeat-n-gram loop guard, and
+    /// `seen` counts its tokens. `suppressedIds` are never picked.
+    /// `rng` is the request's randomness source (see `SamplerRNG`).
+    package static func sample(_ logitsIn: [Float], vocabSize: Int, options: GenerationOptions,
+                               generated: ArraySlice<Int>, seen: [Int: Int], suppressedIds: Set<Int>,
+                               rng: inout SamplerRNG) -> Int {
         var logits = logitsIn
-        let vocab = min(config.vocabSize, logits.count)
+        let vocab = min(vocabSize, logits.count)
         for t in suppressedIds where t >= 0 && t < vocab { logits[t] = -.infinity }
-        if banEOS {
-            for t in generator.eosTokens where t >= 0 && t < vocab { logits[t] = -.infinity }
-        }
         if options.presencePenalty != 0 || options.frequencyPenalty != 0 {
             for (t, n) in seen where t >= 0 && t < vocab {
                 logits[t] -= options.presencePenalty + options.frequencyPenalty * Float(n)
@@ -647,7 +645,7 @@ public final class SwiftletSession: @unchecked Sendable {
         // suppressed or masked), so greedy/sampling cannot fall back to a
         // masked token or NaN probabilities.
         if options.noRepeatNGram >= 2 {
-            let banned = Self.noRepeatNGramBanned(generated: generated, n: options.noRepeatNGram)
+            let banned = noRepeatNGramBanned(generated: generated, n: options.noRepeatNGram)
             if !banned.isEmpty,
                (0..<vocab).contains(where: { !banned.contains($0) && logits[$0].isFinite }) {
                 for t in banned where t >= 0 && t < vocab { logits[t] = -.infinity }
@@ -846,10 +844,12 @@ public final class SwiftletSession: @unchecked Sendable {
                             } else {
                                 eosAllowed = false
                             }
-                            let best = self.sample(
-                                logits, options: options, generated: generated[repetitionStart...],
-                                seen: generatedCounts, banEOS: !eosAllowed,
-                                suppressedIds: suppressedIds, rng: &samplerRNG
+                            let best = Self.sample(
+                                logits, vocabSize: self.config.vocabSize, options: options,
+                                generated: generated[repetitionStart...], seen: generatedCounts,
+                                suppressedIds: eosAllowed
+                                    ? suppressedIds : suppressedIds.union(self.generator.eosTokens),
+                                rng: &samplerRNG
                             )
                             if self.generator.eosTokens.contains(best) {
                                 finishReason = .stop
