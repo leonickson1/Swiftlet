@@ -30,6 +30,9 @@ model folder there.
   the reply limit, and the server's status, with Start, Stop and its log.
   "Choose Folder…" adds a model that lives outside `~/models`.
 - A reply that reaches the reply limit ends with a note saying so.
+- At launch, at most once a day, the app asks GitHub for the latest Swiftlet
+  release and shows a banner when it is newer than the app. Settings > General
+  turns this off; the app then makes no request.
 - The "OpenAI-compatible server" service talks to any other server that speaks
   the Chat Completions API.
 

@@ -355,6 +355,7 @@ struct macaiApp: App {
         // Enable badge for existing users who were authorized without .badge
         NotificationPresenter.shared.enableBadgeForExistingUsers()
 
+        Task { await UpdateCheck.run() }
     }
 
     var body: some Scene {

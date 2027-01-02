@@ -15,6 +15,8 @@ Changes from macai, starting from macai commit 99300f7 (2026-08-16):
   works through the "OpenAI-compatible server" service.
 - Removed iCloud sync, the App Sandbox and the Sparkle updater; the app is
   ad-hoc signed and updated through Homebrew.
+- Added a daily check for a newer Swiftlet release, with a banner and a
+  switch in Settings.
 - Replaced macai's upgrade patches for older macai databases with
   first-launch setup, and moved the database to
   ~/Library/Application Support/Swiftlet Chat.
