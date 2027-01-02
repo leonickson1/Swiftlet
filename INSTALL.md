@@ -62,9 +62,11 @@ With Homebrew, `brew install leonickson1/tap/swiftlet` installs the same
 binaries and puts `swiftlet`, `swiftlet-repack` and `swiftlet-server` on your
 PATH, so in step 3 you can drop the `.build/release/` prefix.
 
-The prebuilt binaries run as is on macOS 26 or later. On macOS 14 or 15 they
+The v0.2.0 binaries run as is on macOS 26 or later. On macOS 14 or 15 they
 also need Xcode 26 in `/Applications`, because they link
-`libswiftCompatibilitySpan.dylib`, which macOS only ships from 26 on.
+`libswiftCompatibilitySpan.dylib`, which macOS only ships from 26 on. Archives
+built by the current `scripts/package-release.sh` include that library, so they
+run on macOS 14 or 15 without Xcode; keep it next to the binaries.
 
 ---
 

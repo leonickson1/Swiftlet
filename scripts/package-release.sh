@@ -1,8 +1,9 @@
 #!/bin/bash
 # Builds the prebuilt release archive the Homebrew formula installs:
 # swiftlet, swiftlet-repack and swiftlet-server with their resource bundles,
-# LICENSE, THIRD_PARTY_NOTICES.md and a short README.txt. The version comes
-# from Sources/SwiftletCore/SwiftletVersion.swift.
+# libswiftCompatibilitySpan.dylib, LICENSE, THIRD_PARTY_NOTICES.md and a short
+# README.txt. The version comes from
+# Sources/SwiftletCore/SwiftletVersion.swift.
 #
 #   scripts/package-release.sh [output folder]   (default: dist/)
 #
@@ -16,6 +17,12 @@ version="$(sed -n 's/.*string = "\([0-9.]*\)".*/\1/p' "$root/Sources/SwiftletCor
 [ -n "$version" ] || { echo "could not read the version" >&2; exit 1; }
 out="${1:-$root/dist}"
 name="swiftlet-v$version-macos-arm64"
+
+# macOS 14 and 15 do not ship this Swift runtime library, so it goes next to
+# the binaries (@loader_path is one of their rpaths). The folder is named
+# swift-6.2 in later toolchains too.
+span="$(dirname "$(xcrun --find swift)")/../lib/swift-6.2/macosx/libswiftCompatibilitySpan.dylib"
+[ -f "$span" ] || { echo "libswiftCompatibilitySpan.dylib not found at $span" >&2; exit 1; }
 
 cd "$root"
 swift build -c release --arch arm64
@@ -33,6 +40,8 @@ done
 for bundle in "$bin"/*.bundle; do
     cp -R "$bundle" "$dir/"
 done
+# Copied as it is: it keeps Apple's signature.
+cp "$span" "$dir/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$dir/"
 
 reported="$("$dir/swiftlet" --version)"
@@ -45,9 +54,8 @@ cat > "$dir/README.txt" <<EOF
 Swiftlet v$version for Apple Silicon Macs (M1 or later).
 Source: https://github.com/leonickson1/Swiftlet (Apache License 2.0)
 
-The binaries run as is on macOS 26 or later. On macOS 14 or 15 they also
-need Xcode 26 in /Applications, because they link a Swift library that macOS
-only ships from 26 on.
+The binaries run on macOS 14 or later without Xcode. macOS 14 and 15 use the
+libswiftCompatibilitySpan.dylib in this folder, so keep it next to them.
 
 Quick start (needs about 20 GB of free disk for the 35B model):
 
