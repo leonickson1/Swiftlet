@@ -98,6 +98,27 @@ on the volume holding `~/models`. If that directory does not exist, the
 command checks your home volume. If you built from source, add the commit,
 then add your benchmark results before posting.
 
+Use `swiftlet bench <model-dir>` for a comparable result. It prints one
+Markdown row with the short and long medians side by side, followed by
+`sysinfo` for the volume holding the model.
+
+```sh
+swiftlet bench ~/models/qwen3.6-35b.qpack --cache-gb 8 --runs 3
+```
+
+The two fixed text prompts use no chat template. On Qwen3.6-35B they
+encode to 16 and 503 tokens. The model stays loaded on Metal. Each prompt
+gets one unmeasured warmup, then three greedy runs by default, with a fresh
+decode state and empty expert cache each time. A run must generate all 64
+tokens. Time to first token starts at generation, after tokenization.
+Prefill and decode rates use the generator's separate timers.
+
+The OS page cache is left alone. Before each measured run, the command
+checks the fraction of pages resident for each distinct expert used by the
+warmup. The row shows the lowest run average for each prompt, or `unknown`
+if the measurement is unavailable. Add `--json` for raw samples, medians
+and machine details in one object. Diagnostics go to stderr.
+
 The 35B also runs on an iPhone 17 in about 2.5 GB of RAM, at about 1 tok/s
 (measured before v0.1.0). [ANEMLL](https://www.anemll.com/) showed a 397B MoE
 streaming on an iPhone 17 Pro as a proof of concept in early 2026.
