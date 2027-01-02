@@ -1,6 +1,36 @@
 import Foundation
 import Metal
 
+/// A blocking GPU command buffer finished in a state other than `.completed`
+/// (a fault, a timeout, an eviction). The shared output buffers then hold
+/// whatever the last successful command wrote, so the only safe reaction is
+/// to stop the step with this error rather than read them back and keep
+/// generating from wrong numbers. The server turns the throw into a failed
+/// request; the step counters still record the failure.
+public struct GPUCommandError: Swift.Error, Equatable, CustomStringConvertible {
+    public let description: String
+
+    /// nil for a completed buffer; otherwise one line naming the work, the
+    /// buffer's status and the driver's own error when it reports one.
+    public static func check(
+        status: MTLCommandBufferStatus, error: (any Swift.Error)?, label: String
+    ) -> GPUCommandError? {
+        guard status != .completed else { return nil }
+        let name: String
+        switch status {
+        case .notEnqueued: name = "notEnqueued"
+        case .enqueued: name = "enqueued"
+        case .committed: name = "committed"
+        case .scheduled: name = "scheduled"
+        case .error: name = "error"
+        default: name = "status \(status.rawValue)"
+        }
+        var line = "GPU command buffer for \(label) finished as \(name), not completed"
+        if let error { line += ": \(error.localizedDescription)" }
+        return GPUCommandError(description: line)
+    }
+}
+
 /// Metal device/queue/pipeline owner for the GPU runtime. The convenience
 /// methods here are blocking (dispatch + wait) and copy in/out; the streaming
 /// runtime will manage persistent buffers itself.
@@ -1176,6 +1206,10 @@ public final class MetalEngine {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        if let failure = GPUCommandError.check(
+            status: cb.status, error: cb.error, label: "gemvQuantized") {
+            throw failure
+        }
 
         return Array(UnsafeBufferPointer(
             start: yBuf.contents().bindMemory(to: Float.self, capacity: outDim), count: outDim
@@ -1340,6 +1374,10 @@ public final class MetalEngine {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        if let failure = GPUCommandError.check(
+            status: cb.status, error: cb.error, label: "gated_delta_step") {
+            throw failure
+        }
 
         let y = Array(UnsafeBufferPointer(
             start: yBuf.contents().bindMemory(to: Float.self, capacity: T * Hv * Dv), count: T * Hv * Dv
