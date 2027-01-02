@@ -65,8 +65,8 @@ rebinding, where a remote name resolves to a local address.
 
 ## Endpoints
 
-Use the exact method and path. A trailing slash or query string changes
-the route.
+Use the exact method and path. A trailing slash changes the route. A query
+string is ignored.
 
 **GET /v1/models** returns a list with one entry owned by `swiftlet`.
 Read `data[0].id` for the model ID. The server uses that same ID in the
@@ -75,6 +75,14 @@ request named a different model. Run the client examples in another terminal.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/models
+```
+
+**GET /v1/models/{id}** returns that entry alone when `{id}` is the served
+model ID, and 404 `model_not_found` for any other ID. Percent-encoded IDs
+are decoded first. Set `MODEL_ID` to the ID from the list.
+
+```sh
+curl -fsS "http://127.0.0.1:8080/v1/models/$MODEL_ID"
 ```
 
 **POST /v1/chat/completions** takes a JSON object. Send the conversation
@@ -297,6 +305,7 @@ uploads. A header or size refusal closes the connection.
 | 403 | `forbidden_origin` | `Origin "<value>" is not this server's own page; cross-site requests are refused` |
 | 403 | `forbidden_host` | `Host "<value>" is not a loopback name; this server answers only 127.0.0.1, localhost, ::1 and host.docker.internal` |
 | 404 | `not_found` | `not found` |
+| 404 | `model_not_found` | `model "<id>" does not exist` |
 | 413 | `payload_too_large` | `Content-Length <size> exceeds this server's request body limit of 268435456 bytes` |
 | 413 | `payload_too_large` | `request body exceeds this server's limit of 268435456 bytes` |
 | 500 | `generation_failed` | The underlying generation error's description |
