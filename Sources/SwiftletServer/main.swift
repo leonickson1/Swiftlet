@@ -912,12 +912,24 @@ final class HTTPHandler: ChannelInboundHandler {
     }
 
     private func route(context: ChannelHandlerContext, head: HTTPRequestHead, body: ByteBuffer) {
-        switch (head.method, head.uri) {
+        // Route on the path alone: some clients add a query string to every request.
+        let path = String(head.uri.prefix { $0 != "?" })
+        let model = ["id": modelName, "object": "model", "owned_by": "swiftlet"]
+        let modelPrefix = "/v1/models/"
+        switch (head.method, path) {
         case (.GET, "/v1/models"):
-            respondJSON(context, status: .ok, data: jsonData([
-                "object": "list",
-                "data": [["id": modelName, "object": "model", "owned_by": "swiftlet"]],
-            ]))
+            respondJSON(context, status: .ok, data: jsonData(["object": "list", "data": [model]]))
+        case (.GET, _) where path.hasPrefix(modelPrefix) && path != modelPrefix:
+            // The id may hold slashes, sent as they are or escaped.
+            let escaped = String(path.dropFirst(modelPrefix.count))
+            let id = escaped.removingPercentEncoding ?? escaped
+            if id == modelName {
+                respondJSON(context, status: .ok, data: jsonData(model))
+            } else {
+                respondError(context, RequestRefusal(
+                    status: .notFound, description: "model \"\(id)\" does not exist",
+                    code: "model_not_found"))
+            }
         case (.POST, "/v1/chat/completions"):
             handleChat(context: context, body: body)
         case (.POST, "/v1/cache/flush"):

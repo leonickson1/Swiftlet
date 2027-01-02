@@ -6,7 +6,7 @@ import Testing
 @testable import SwiftletServer
 
 @Suite struct CacheFlushTests {
-    private final class ProbeModel: InferenceModel, @unchecked Sendable {
+    final class ProbeModel: InferenceModel, @unchecked Sendable {
         enum ProbeError: Swift.Error { case cancellationTimedOut }
         let config: QwenConfig
         let modelDir: URL
@@ -61,7 +61,7 @@ import Testing
         }
     }
 
-    private func makeSession(_ model: ProbeModel) -> SwiftletSession {
+    func makeSession(_ model: ProbeModel) -> SwiftletSession {
         SwiftletSession(
             testingModel: model, modelDir: model.modelDir,
             encodeText: { _ in [20] }, // the ids renderMessages gives this turn
@@ -78,8 +78,9 @@ import Testing
 
     /// Exercise the real HTTP pipeline on an ephemeral loopback port; only
     /// model inference and tokenization are replaced with deterministic probes.
-    private func withServer(
-        session: SwiftletSession, _ body: (URL) async throws -> Void
+    func withServer(
+        session: SwiftletSession, modelName: String = "test",
+        _ body: (URL) async throws -> Void
     ) async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let queue = DispatchQueue(label: "swiftlet.test.generation")
@@ -89,7 +90,7 @@ import Testing
                 .childChannelInitializer { channel in
                     channel.pipeline.configureHTTPServerPipeline().flatMap {
                         channel.pipeline.addHandler(HTTPHandler(
-                            session: session, modelName: "test", generationQueue: queue,
+                            session: session, modelName: modelName, generationQueue: queue,
                             shutdown: shutdown))
                     }
                 }
