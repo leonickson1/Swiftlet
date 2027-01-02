@@ -96,6 +96,114 @@ final class SwiftletTests: XCTestCase {
         }
     }
 
+    // MARK: - Server version
+
+    /// An executable shell script standing in for swiftlet-server.
+    private func fakeServer(_ body: String) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fake-server-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let binary = folder.appendingPathComponent("swiftlet-server")
+        try "#!/bin/sh\n\(body)\n".write(to: binary, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        return binary
+    }
+
+    @MainActor
+    func testFailedStartOfAnOlderServerSaysHowToUpgrade() async throws {
+        let binary = try fakeServer("""
+        [ "$1" = --version ] && { echo "swiftlet-server 0.0.1"; exit 0; }
+        echo "swiftlet-server: unknown flag" >&2
+        exit 2
+        """)
+        UserDefaults.standard.set(binary.path, forKey: SwiftletServer.serverPathKey)
+        defer { SwiftletServer.shared.stop(waitForExit: true) }
+        do {
+            _ = try await SwiftletServer.shared.ensureRunning(model: binary.deletingLastPathComponent().path)
+            XCTFail("expected an error")
+        }
+        catch {
+            XCTAssertTrue(error.localizedDescription.contains("brew upgrade leonickson1/tap/swiftlet"),
+                          error.localizedDescription)
+        }
+    }
+
+    func testVersionsCompareAsNumbers() async throws {
+        let binary = try fakeServer(#"echo "swiftlet-server 0.9.0""#)
+        let older = await SwiftletVersionCheck(appVersion: "0.10.0").check(binary)
+        XCTAssertEqual(older.status, .older("0.9.0"))
+        for app in ["0.9.0", "0.8.5"] {
+            let result = await SwiftletVersionCheck(appVersion: app).check(binary)
+            XCTAssertEqual(result.status, .current, app)
+        }
+    }
+
+    func testUnreadableVersionsAreUnknown() async throws {
+        let check = SwiftletVersionCheck(appVersion: "0.2.0", timeout: 0.5)
+        for body in [
+            "exit 2", "echo 'swiftlet-server 0.1.0'; exit 1", "true", "echo hello", "echo swiftlet-server",
+            "echo 'swiftlet-server banana'", "echo 'other 0.1.0'", "exec sleep 30", "exec yes",
+        ] {
+            let started = Date()
+            let result = await check.check(try fakeServer(body))
+            XCTAssertEqual(result.status, .unknown, body)
+            XCTAssertLessThan(Date().timeIntervalSince(started), 10, body)
+        }
+        let missing = await check.check(URL(fileURLWithPath: "/nonexistent/swiftlet-server"))
+        XCTAssertEqual(missing.status, .unknown)
+    }
+
+    func testAChildHoldingThePipeDoesNotBlockTheCheck() async throws {
+        let started = Date()
+        let result = await SwiftletVersionCheck(appVersion: "0.2.0")
+            .check(try fakeServer("sleep 20 &\necho 'swiftlet-server 0.2.0'"))
+        XCTAssertEqual(result.status, .current)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+    }
+
+    func testVersionIsReadAgainOnlyWhenTheLinkedFileChanges() async throws {
+        let binary = try fakeServer(#"echo run >> "$0.runs"; echo "swiftlet-server 0.1.0""#)
+        let link = binary.deletingLastPathComponent().appendingPathComponent("linked")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: binary)
+        let check = SwiftletVersionCheck(appVersion: "0.2.0")
+
+        let first = await check.check(link)
+        let second = await check.check(link)
+        XCTAssertTrue(first.isNew)
+        XCTAssertFalse(second.isNew)
+        XCTAssertEqual(second.status, .older("0.1.0"))
+
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: binary.path)
+        let third = await check.check(link)
+        XCTAssertTrue(third.isNew)
+        let runs = try String(contentsOf: binary.appendingPathExtension("runs"), encoding: .utf8)
+        XCTAssertEqual(runs, "run\nrun\n")
+    }
+
+    @MainActor
+    func testStopDuringTheVersionCheckLaunchesNothing() async throws {
+        let binary = try fakeServer(#"[ "$1" = --version ] && exec sleep 2; echo run > "$0.launched""#)
+        UserDefaults.standard.set(binary.path, forKey: SwiftletServer.serverPathKey)
+        defer { SwiftletServer.shared.stop(waitForExit: true) }
+        // Before the start task runs, and while --version is running.
+        for delay: UInt64 in [0, 500_000_000] {
+            let start = Task {
+                try await SwiftletServer.shared.ensureRunning(model: binary.deletingLastPathComponent().path)
+            }
+            await Task.yield()
+            try await Task.sleep(nanoseconds: delay)
+            SwiftletServer.shared.stop()
+            let result = await start.result
+            XCTAssertThrowsError(try result.get()) {
+                XCTAssertEqual($0 as? SwiftletServerError, .stopped)
+            }
+            // An earlier .failed state survives stop(); .starting would be stuck.
+            if case .starting = SwiftletServer.shared.state { XCTFail("still starting") }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: binary.path + ".launched"))
+    }
+
     // MARK: - Live, against a real model
 
     private func liveModel() throws -> String {

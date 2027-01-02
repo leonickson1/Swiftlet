@@ -45,6 +45,84 @@ enum SwiftletServerError: LocalizedError, Equatable {
     }
 }
 
+/// Compares an installed swiftlet-server's `--version` with the app's, running
+/// each binary once per modification date.
+actor SwiftletVersionCheck {
+    enum Status: Equatable {
+        case current
+        case older(String)
+        case unknown
+    }
+
+    private let appVersion: String
+    private let timeout: TimeInterval
+    private var cache: [String: (modified: Date?, status: Status)] = [:]
+
+    init(appVersion: String, timeout: TimeInterval = 5) {
+        self.appVersion = appVersion
+        self.timeout = timeout
+    }
+
+    /// `isNew` is false when the answer came from the cache.
+    func check(_ binary: URL) async -> (status: Status, isNew: Bool) {
+        // Homebrew's path is a link; `brew upgrade` changes what it points to.
+        let path = binary.resolvingSymlinksInPath().path
+        let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        if let cached = cache[path], cached.modified == modified {
+            return (cached.status, false)
+        }
+        let status: Status
+        if let version = Self.parse(await Self.versionOutput(path, timeout: timeout)) {
+            let older = version.compare(appVersion, options: .numeric) == .orderedAscending
+            status = older ? .older(version) : .current
+        }
+        else {
+            status = .unknown
+        }
+        // A cancelled start kills the run early, which says nothing about the binary.
+        if !Task.isCancelled {
+            cache[path] = (modified, status)
+        }
+        return (status, true)
+    }
+
+    /// The number in `swiftlet-server 0.2.0`.
+    static func parse(_ output: String) -> String? {
+        let words = output.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 2, words[0] == "swiftlet-server",
+              words[1].range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil
+        else { return nil }
+        return String(words[1])
+    }
+
+    /// What `--version` prints, or "" if it fails or outlasts the timeout.
+    private static func versionOutput(_ path: String, timeout: TimeInterval) async -> String {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["--version"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return "" }
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard !process.isRunning else {
+            kill(process.processIdentifier, SIGKILL)
+            return ""
+        }
+        guard process.terminationStatus == 0 else { return "" }
+        // Never wait for end of file: a child of the binary may hold the pipe open.
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        var buffer = [UInt8](repeating: 0, count: 256)
+        let count = read(fd, &buffer, buffer.count)
+        return String(decoding: buffer.prefix(max(0, count)), as: UTF8.self)
+    }
+}
+
 @MainActor
 final class SwiftletServer: ObservableObject {
     static let shared = SwiftletServer()
@@ -88,6 +166,12 @@ final class SwiftletServer: ObservableObject {
     private var startTask: Task<URL, Error>?
     private var startingModel: String?
     private var partialLine = ""
+    private let versionCheck = SwiftletVersionCheck(appVersion: SwiftletServer.appVersion)
+    private var unsaidVersionNotice: String?
+
+    nonisolated static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
 
     private init() {
         Self.stopLeftoverServer()
@@ -129,6 +213,12 @@ final class SwiftletServer: ObservableObject {
             }
         }
         return try await task.value
+    }
+
+    /// The note about an old or unreadable server version, once per binary.
+    func takeVersionNotice() -> String? {
+        defer { unsaidVersionNotice = nil }
+        return unsaidVersionNotice
     }
 
     var servedModelID: String? {
@@ -201,6 +291,28 @@ final class SwiftletServer: ObservableObject {
             return try fail(.modelMissing(model))
         }
 
+        // A stop can arrive before this task first runs; leave the state to it.
+        guard !Task.isCancelled else { throw SwiftletServerError.stopped }
+        state = .starting(model: model)
+        let version = await versionCheck.check(binary)
+        // Stopped, or switched to another model, while the version was read.
+        guard !Task.isCancelled else { throw SwiftletServerError.stopped }
+        let upgrade = "brew upgrade leonickson1/tap/swiftlet"
+        var outdated = ""
+        switch version.status {
+        case .current:
+            unsaidVersionNotice = nil
+        case .older(let installed):
+            outdated = "swiftlet-server \(installed) is older than Swiftlet Chat \(Self.appVersion). "
+                + "Update it with: \(upgrade)"
+            if version.isNew { unsaidVersionNotice = outdated }
+        case .unknown:
+            if version.isNew {
+                unsaidVersionNotice =
+                    "Could not read the swiftlet-server version. If it is out of date, run: \(upgrade)"
+            }
+        }
+
         let port = try Self.freePort()
         let cacheGB = Self.cacheGB
         let process = Process()
@@ -230,7 +342,6 @@ final class SwiftletServer: ObservableObject {
 
         recentOutput = ["$ \(binary.path) \(process.arguments!.joined(separator: " "))"]
         partialLine = ""
-        state = .starting(model: model)
         try process.run()
         self.process = process
         cacheGBInUse = cacheGB
@@ -246,7 +357,8 @@ final class SwiftletServer: ObservableObject {
                 self.process = nil
                 cacheGBInUse = nil
                 try? FileManager.default.removeItem(at: Self.pidURL)
-                return try fail(.exited(code: process.terminationStatus, detail: lastMeaningfulLine()))
+                let detail = [lastMeaningfulLine(), outdated].filter { !$0.isEmpty }.joined(separator: " ")
+                return try fail(.exited(code: process.terminationStatus, detail: detail))
             }
             if let modelID = await Self.servedModel(base: base) {
                 guard self.process === process else { throw SwiftletServerError.stopped }
