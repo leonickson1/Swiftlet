@@ -108,9 +108,11 @@ like large models but recall facts like small ones.
 
 ## Quick start: try it on a Mac
 
-Prebuilt binaries for Apple Silicon, no Xcode needed on macOS 26 or later. On
-macOS 14 or 15, the prebuilt binaries also need Xcode 26 installed, because they
-link a Swift library that macOS only ships from 26 on. With Homebrew:
+Prebuilt binaries for Apple Silicon. The v0.2.0 binaries need no Xcode on macOS
+26 or later; on macOS 14 or 15 they also need Xcode 26 installed, because they
+link a Swift library that macOS only ships from 26 on. Archives built by the
+current `scripts/package-release.sh` include that library and need no Xcode.
+With Homebrew:
 
 ```bash
 brew install leonickson1/tap/swiftlet

@@ -31,6 +31,9 @@ Swiftlet builds on the work of several open-source projects.
 - **swift-transformers** (Apache 2.0), Hugging Face: tokenization and chat
   templates.
 - **swift-nio** (Apache 2.0), Apple Inc.: the loopback HTTP server.
+- **Swift runtime** (Apache 2.0 with Runtime Library Exception), Apple Inc.,
+  https://github.com/swiftlang/swift: release archives include
+  `libswiftCompatibilitySpan.dylib`, copied unmodified from the Xcode toolchain.
 
 ## Swiftlet Chat
 
