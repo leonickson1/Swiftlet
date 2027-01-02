@@ -39,6 +39,9 @@ jobs:
       - name: swift build
         run: swift build
 
+      - name: Run CLI regression tests
+        run: python3 scripts/test_cli_failures.py --bin-dir .build/debug
+
       - name: swift test
         shell: bash
         run: |
