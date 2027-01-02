@@ -17,7 +17,7 @@ func parseChatTurns(_ arguments: ArraySlice<String>) throws -> (turns: [String],
     var thinking = false
     while let arg = args.next() {
         switch arg {
-        case "--max-new", "--cache-gb", "--system":
+        case "--max-new", "--cache-gb", "--system", "--temperature", "--top-p", "--seed":
             _ = args.next()
         case "--think":
             thinking = true

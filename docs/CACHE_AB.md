@@ -64,7 +64,7 @@ cannot hold that many at once. Token-major keeps every batch at top-k. It
 costs TTFT, equally in both arms, and changes nothing about decode, which
 is what the experiment measures.
 
-Decoding in `generate` is always greedy (argmax), so every run produces the
+Decoding in `generate` is greedy (argmax) without sampling flags, so every run produces the
 identical token sequence and therefore the identical routing. The runner
 checks that all answers are byte identical before it summarises anything.
 If they are not, the arms did not see the same work and the comparison is

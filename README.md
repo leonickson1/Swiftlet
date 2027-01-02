@@ -203,7 +203,14 @@ git diff | .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack "Review this 
 # turns; a line of """ starts a multi-line turn and another one ends it:
 .build/release/swiftlet chat ~/models/qwen3.6-35b.qpack
 
-# One-shot generation with stats:
+# Sampling: chat defaults to temperature 0.7 and top-p 0.8. The same --seed,
+# prompt and settings give the same answer again. --greedy always takes the
+# top token, so it can't be combined with --temperature or --top-p:
+.build/release/swiftlet chat ~/models/qwen3.6-35b.qpack \
+  --temperature 0.2 --top-p 0.9 --seed 42 "Suggest a name for a cat."
+
+# One-shot generation with stats. It is greedy unless --temperature, --top-p
+# or --seed is given:
 .build/release/swiftlet generate ~/models/qwen3.6-35b.qpack \
   --gpu --chat --prompt "Explain expert streaming in one paragraph."
 
